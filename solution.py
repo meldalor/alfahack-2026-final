@@ -701,8 +701,15 @@ def final_stage(spec, prep, plan, X, Xt, y, cfg, researcher, writer, budget, wor
 
     big = len(X) > 300_000
     lr_main = 0.05 if big else 0.03
+    bounded = researcher.constrained_fit
+    if bounded and left() >= 12.0:
+        r = safe_fit(fit_linear, X, y, Xt, plan, spec, cfg, N_JOBS, min(30.0, left() * 0.50),
+                     name="ridge", max_fit_rows=150_000)
+        if r is not None and r.test is not None:
+            results.append(r)
+            publish(r.name)
     # 4.1 основная LightGBM с найденной конфигурацией
-    lim = max(60.0, min(left() * 0.5, eval_t * 15 + 300))
+    lim = left() * 0.85 if bounded else max(60.0, min(left() * 0.5, eval_t * 15 + 300))
     # итераций до ранней остановки примерно обратно шагу: если по времени экспериментов видно, что модель с
     # мелким шагом не успеет все фолды, шаг крупнее (недоученный фолд хуже модели с крупным шагом)
     one_fit = eval_t / max(1, researcher.n_seeds) * (1.3 if spec.task_type == "multiclass" else 1.2)
@@ -712,11 +719,13 @@ def final_stage(spec, prep, plan, X, Xt, y, cfg, researcher, writer, budget, wor
             break
     if lr_main != (0.05 if big else 0.03):
         log(f"lgb_main: шаг {lr_main} — с меньшим не успеет за {lim:.0f}s")
-    r = safe_fit(fit_lgb, X, y, Xt, plan, spec, cfg, N_JOBS, lim, lr=lr_main, es=200, seed=0, name="lgb_main")
-    if r is not None:
-        log(f"lgb_main: {spec.metric}={r.score:.5f} итерации={r.iters} за {r.seconds:.0f}s")
-        results.append(r)
-        publish("lgb_main")
+    if not bounded or lim >= 5.0:
+        r = safe_fit(fit_lgb, X, y, Xt, plan, spec, cfg, N_JOBS, lim, lr=lr_main, es=200, seed=0,
+                     name="lgb_main", share_budget=bounded)
+        if r is not None:
+            log(f"lgb_main: {spec.metric}={r.score:.5f} итерации={r.iters} за {r.seconds:.0f}s")
+            results.append(r)
+            publish("lgb_main")
     # 4.1б та же конфигурация с шагом из исследования: дёшево и иногда лучше на сдвинутых данных
     if left() > eval_t * 3 + 60:
         r = safe_fit(fit_lgb, X, y, Xt, plan, spec, cfg, N_JOBS, max(60.0, left() * 0.2), lr=researcher.eval_lr,
@@ -805,7 +814,8 @@ def final_stage(spec, prep, plan, X, Xt, y, cfg, researcher, writer, budget, wor
 
     # Tier 1: базовые разнообразные семейства
     if spec.task_type == "regression":
-        fit_extra("ridge", fit_linear, {"kind": "ridge", "top_cols": top_cols}, min_need=15.0)
+        if not bounded:
+            fit_extra("ridge", fit_linear, {"kind": "ridge", "top_cols": top_cols}, min_need=15.0)
     else:
         fit_extra("logreg", fit_linear, {"kind": "logreg", "top_cols": top_cols}, min_need=20.0)
     if not late_cat:

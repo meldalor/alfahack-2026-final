@@ -88,6 +88,9 @@ class Researcher:
         self.eval_times = []
         self.n_rows = len(prep.X)
         self.eval_lr = 0.1 if self.n_rows > 2000 else 0.05
+        self.constrained_fit = (spec.task_type == "regression" and plan.time_col is None
+                                and self.n_rows >= 400_000 and prep.X.shape[1] <= 24
+                                and self.budget.left() < 180.0)
         self.llm_rounds = 0
         self.max_llm_rounds = 5
         self.since_llm = 0
@@ -154,13 +157,13 @@ class Researcher:
             return float(d.get("score", r.score))
         return float(r.score)
 
-    def evaluate(self, X, cfg, label: str, time_limit=None, Xt=None, seed: int = 0):
+    def evaluate(self, X, cfg, label: str, time_limit=None, Xt=None, seed: int = 0, share_budget=False):
         limit = time_limit or max(60.0, min(900.0, self.budget.left() * 0.25))
         t0 = time.time()
         if self.sub is not None:
             X = X.iloc[self.sub].reset_index(drop=True)
         r = fit_lgb(X, self.ey, Xt, self.eplan, self.spec, cfg, self.n_jobs, limit, lr=self.eval_lr, es=50,
-                    predict_test=Xt is not None, seed=seed, name=label)
+                    predict_test=Xt is not None, seed=seed, name=label, share_budget=share_budget)
         # на быстрых данных усредняем несколько сидов: разница между гипотезами меньше тонет в шуме
         if self.n_seeds > 1 and not np.isnan(r.oof[self.eplan.oof_mask]).any():
             runs = [r]
@@ -551,7 +554,12 @@ numpy as np are available. Fix this error and any similar problems; keep all oth
 
     def baseline(self, on_result=None):
         X, Xt = self.frames()
-        s, r = self.evaluate(X, self.cfg, "baseline", time_limit=max(120.0, self.budget.left() * 0.2), Xt=Xt)
+        remaining = self.budget.left()
+        limit = max(120.0, remaining * 0.2)
+        if self.constrained_fit:
+            limit = max(5.0, remaining * 0.62)
+        s, r = self.evaluate(X, self.cfg, "baseline", time_limit=limit, Xt=Xt,
+                             share_budget=self.constrained_fit)
         if on_result is not None and r.test is not None:
             try:
                 on_result(r)
@@ -567,7 +575,7 @@ numpy as np are available. Fix this error and any similar problems; keep all oth
             self.journal.append({"id": 0, "title": "базовая LightGBM", "source": "builtin", "score": None,
                                  "accepted": False, "error": "не уложилась во время"})
             return None
-        if r.seconds < 8:
+        if r.seconds < 8 and not self.constrained_fit:
             self.n_seeds = 3
             X, _ = self.frames()
             s, r = self.evaluate(X, self.cfg, "baseline3")

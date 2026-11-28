@@ -145,6 +145,47 @@ class FinalTests(unittest.TestCase):
             (own/'sample_submission.csv').write_text('id,y\n2,0\n')
             self.assertEqual(Path(find_files(task,task.read_text(),search_parent=False)['sample']),own/'sample_submission.csv')
 
+    def test_lgb_time_slices_cover_all_validation_folds(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from ag_models import ModelConfig, fit_lgb
+
+        X = pd.DataFrame({"x": np.arange(120, dtype=float)})
+        y = X.x.to_numpy()
+        plan = make_plan(X, y, "regression", n_folds=3)
+        spec = TaskSpec("", "", "id", "y", task_type="regression", metric="mae")
+        now = [100.0]
+        stops = []
+
+        class Model:
+            best_iteration = 1
+
+            def predict(self, frame, **kwargs):
+                return frame.x.to_numpy()
+
+            def feature_importance(self, kind):
+                return [1]
+
+        def train(*args, callbacks, **kwargs):
+            import lightgbm as lgb
+
+            env = SimpleNamespace(iteration=1, evaluation_result_list=[])
+            now[0] += 12.1 if not stops else 0.1
+            try:
+                callbacks[-1](env)
+            except lgb.callback.EarlyStopException:
+                stops.append(env.iteration)
+            return Model()
+
+        with patch("ag_models.time.time", side_effect=lambda: now[0]), patch("lightgbm.train", side_effect=train):
+            r = fit_lgb(X, y, X.head(8), plan, spec, ModelConfig(), 1, 36, share_budget=True)
+        self.assertEqual(stops, [1])
+        self.assertEqual(len(r.iters), 3)
+        np.testing.assert_array_equal(r.oof, y)
+        np.testing.assert_array_equal(r.test, y[:8])
+        self.assertTrue(r.config["time_cut"])
+
     def test_metric_and_deadline(self):
         self.assertEqual(parse_metric('Метрика: PR-AUC')[0],'average_precision')
         self.assertEqual(lgb_objective('binary','average_precision',2)['metric'],'average_precision')
@@ -201,6 +242,19 @@ class FinalTests(unittest.TestCase):
         self.assertIsNotNone(res_c)
         self.assertGreater(res_c.score,0.95)
         self.assertEqual(res_c.test.shape,(len(Xt),2))
+
+    def test_budgeted_ridge_fits_subsamples_and_validates_every_row(self):
+        from ag_models import ModelConfig, fit_linear
+
+        rng = np.random.default_rng(32)
+        X = pd.DataFrame(rng.normal(size=(420, 3)), columns=list("abc"))
+        y = 2.0 * X.a.to_numpy() - 3.0 * X.c.to_numpy() + 4.0
+        plan = make_plan(X, y, "regression", n_folds=3)
+        spec = TaskSpec("", "", "id", "y", task_type="regression", metric="mae")
+        result = fit_linear(X, y, X.head(12), plan, spec, ModelConfig(), 1, 6.0, max_fit_rows=64)
+        self.assertLess(result.score, 0.08)
+        self.assertTrue(np.isfinite(result.oof).all())
+        self.assertEqual(result.test.shape, (12,))
 
     def test_one_to_many_static_and_causal_aggregation(self):
         # Static one-to-many child table (no timestamps)

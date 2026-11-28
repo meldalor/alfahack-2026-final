@@ -219,13 +219,17 @@ def _rmse_raw_log1p(preds, data):
 
 def fit_lgb(X, y, Xt, plan: FoldPlan, spec, cfg: ModelConfig, n_jobs: int, time_limit: float,
             lr: float | None = None, rounds: int = 5000, es: int = 100, seed: int = 0, predict_test: bool = True,
-            name: str = "lgb", offset_col: str | None = None) -> FitResult:
+            name: str = "lgb", offset_col: str | None = None, share_budget: bool = False) -> FitResult:
     """offset_col (регрессия): модель учит поправку к значению этой колонки (например, прошлому таргету объекта);
     где значения нет — к медиане таргета."""
     import lightgbm as lgb
 
     t0 = time.time()
     guard = _TimeGuard(time_limit)
+    end = guard.deadline
+    cv_end = end
+    if share_budget and predict_test and plan.mode == "refit" and Xt is not None:
+        cv_end -= 0.25 * time_limit
     n_classes = len(spec.classes) if spec.task_type != "regression" else 1
     params = dict(DEFAULT_LGB)
     params.update(lgb_objective(spec.task_type, spec.metric, n_classes, cfg.objective_variant))
@@ -250,7 +254,7 @@ def fit_lgb(X, y, Xt, plan: FoldPlan, spec, cfg: ModelConfig, n_jobs: int, time_
 
     def stopper(env):
         if guard.stop_training():
-            raise lgb.callback.EarlyStopException(env.iteration, env.evaluation_result_list)
+            raise lgb.callback.EarlyStopException(env.iteration, env.evaluation_result_list or [])
 
     use_offset = offset_col is not None and spec.task_type == "regression" and offset_col in X.columns
     raw_off = raw_off_t = None
@@ -266,6 +270,11 @@ def fit_lgb(X, y, Xt, plan: FoldPlan, spec, cfg: ModelConfig, n_jobs: int, time_
     test = []
     iters, imps = [], []
     for k, (tr, va) in enumerate(plan.folds):
+        if share_budget:
+            now = time.time()
+            if now >= cv_end:
+                break
+            guard.deadline = now + (cv_end - now) / (len(plan.folds) - k)
         fill = float(np.median(yt[tr])) if use_offset else None
         off = offset(raw_off, fill) if use_offset else None
         dtr = lgb.Dataset(X.iloc[tr], yt[tr], weight=w[tr], free_raw_data=True,
@@ -283,13 +292,14 @@ def fit_lgb(X, y, Xt, plan: FoldPlan, spec, cfg: ModelConfig, n_jobs: int, time_
             pt = m.predict(Xt, num_iteration=bi) + (offset(raw_off_t, fill) if use_offset else 0.0)
             pt = _as_proba(pt, spec.task_type) if spec.task_type != "regression" else inverse_target(pt, cfg.target_transform)
             test.append(pt)
-        if guard.expired() and k < len(plan.folds) - 1:
+        if not share_budget and guard.expired() and k < len(plan.folds) - 1:
             log(f"{name}: время вышло на фолде {k + 1}/{len(plan.folds)}")
             break
     if predict_test and plan.mode == "refit" and Xt is not None:
-        if len(iters) == len(plan.folds) or name in ("base", "lgb_main"):
+        can_refit = len(iters) == len(plan.folds) or (not share_budget and name in ("base", "lgb_main"))
+        if can_refit and (not share_budget or time.time() < end):
             n_round = refit_rounds(iters, plan, len(X))
-            guard.deadline = max(guard.deadline, time.time() + max(45.0, 0.45 * time_limit))
+            guard.deadline = end if share_budget else max(guard.deadline, time.time() + max(45.0, 0.45 * time_limit))
             fill = float(np.median(yt)) if use_offset else None
             m = lgb.train(params, lgb.Dataset(X, yt, weight=w, init_score=offset(raw_off, fill) if use_offset else None),
                           n_round, callbacks=[stopper])
@@ -629,12 +639,12 @@ def fit_et(X, y, Xt, plan: FoldPlan, spec, cfg: ModelConfig, n_jobs: int, time_l
 
 def fit_linear(X, y, Xt, plan: FoldPlan, spec, cfg: ModelConfig, n_jobs: int, time_limit: float,
                kind: str = "ridge", seed: int = 0, name: str | None = None,
-               top_cols: list | None = None, max_cols: int = 90) -> FitResult | None:
+               top_cols: list | None = None, max_cols: int = 90, max_fit_rows: int | None = None) -> FitResult | None:
     """Линейная/аддитивная модель (RidgeCV / LassoCV / HuberRegressor / LogisticRegression):
     быстрое и сильное дополнение к деревьям на гладких зависимостях и в ансамбле."""
     from sklearn.compose import ColumnTransformer, TransformedTargetRegressor
     from sklearn.impute import SimpleImputer
-    from sklearn.linear_model import HuberRegressor, LassoCV, LogisticRegression, RidgeCV
+    from sklearn.linear_model import HuberRegressor, LassoCV, LogisticRegression, Ridge, RidgeCV
     from sklearn.pipeline import make_pipeline
     from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
@@ -693,6 +703,8 @@ def fit_linear(X, y, Xt, plan: FoldPlan, spec, cfg: ModelConfig, n_jobs: int, ti
                 reg = HuberRegressor(alpha=10.0, epsilon=1.2, max_iter=500, tol=1e-3)
             elif kind == "lasso":
                 reg = LassoCV(cv=3, n_alphas=25, max_iter=500, tol=1e-3, random_state=seed, n_jobs=min(n_jobs, 4))
+            elif max_fit_rows is not None:
+                reg = Ridge(alpha=1.0, solver="lsqr", tol=1e-4, max_iter=100)
             else:
                 reg = RidgeCV(alphas=np.logspace(-1, 4, 11))
             return make_pipeline(pre, TransformedTargetRegressor(regressor=reg, transformer=StandardScaler()))
@@ -717,18 +729,28 @@ def fit_linear(X, y, Xt, plan: FoldPlan, spec, cfg: ModelConfig, n_jobs: int, ti
         p[:, clf.classes_.astype(int)] = m.predict_proba(df)
         return p
 
+    def sampled(rows, k):
+        if max_fit_rows is None or len(rows) <= max_fit_rows:
+            return rows
+        return np.sort(np.random.default_rng(seed + k).choice(rows, max_fit_rows, replace=False))
+
     shape = (n, n_classes) if spec.task_type != "regression" else (n,)
     oof = np.full(shape, np.nan)
     test = []
     for k, (tr, va) in enumerate(plan.folds):
-        m = fit_one(X_in.iloc[tr], yt[tr], w[tr])
+        idx = sampled(tr, k)
+        m = fit_one(X_in.iloc[idx], yt[idx], w[idx])
         oof[va] = pred(m, X_in.iloc[va])
         if plan.mode == "cv" and Xt_in is not None:
             test.append(pred(m, Xt_in))
         if k == 0 and _too_slow(t0, plan, time_limit, name):
             return None
     if plan.mode == "refit" and Xt_in is not None:
-        m = fit_one(X_in, yt, w)
+        if max_fit_rows is not None and n > max_fit_rows:
+            idx = sampled(np.arange(n), len(plan.folds))
+            m = fit_one(X_in.iloc[idx], yt[idx], w[idx])
+        else:
+            m = fit_one(X_in, yt, w)
         test = pred(m, Xt_in)
     return _finish(name, oof, test, plan, spec, y, [1] * len(plan.folds), [], t0, cfg)
 

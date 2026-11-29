@@ -1427,6 +1427,28 @@ class Pool5HarnessTests(unittest.TestCase):
         self.assertIn('deliberate_leak', report['events']['changed'])
         self.assertIn('deliberate_leak', report['combined']['changed'])
 
+    def test_release_database_audit_requires_full_result_and_matching_source(self):
+        import json
+
+        from tools.release_check import check_db_audit_output, source_fingerprint
+
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            source = root / "solution.py"
+            source.write_text("print(1)\n")
+            (root / "requirements.txt").write_text("numpy==1.26.4\n")
+            results = {mode: {"compared": 10, "changed": []} for mode in ("sensors", "events", "combined")}
+            prefix = f"AUDIT_SOURCE={source_fingerprint(root)}\nAUDIT_JSON="
+            output = prefix + json.dumps(results)
+            self.assertEqual(check_db_audit_output(output, root), results)
+
+            results["sensors"]["compared"] = 0
+            with self.assertRaises(ValueError):
+                check_db_audit_output(prefix + json.dumps(results), root)
+            source.write_text("print(2)\n")
+            with self.assertRaises(ValueError):
+                check_db_audit_output(output, root)
+
     def test_release_zip_rejects_bad_content(self):
         import zipfile
         from tools.release_check import audit_zip

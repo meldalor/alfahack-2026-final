@@ -111,17 +111,55 @@ def poison_audit(tables):
     return results
 
 
-def db_worker():
+def source_fingerprint(root=ROOT):
+    digest = hashlib.sha256()
+    for path in [root / 'solution.py', *sorted(root.glob('ag_*.py')), root / 'requirements.txt']:
+        digest.update(path.name.encode('utf-8') + b'\0')
+        digest.update(hashlib.sha256(path.read_bytes()).digest())
+    return digest.hexdigest()
+
+
+def check_db_audit_output(output, root=ROOT):
+    source = [line.removeprefix('AUDIT_SOURCE=') for line in output.splitlines() if line.startswith('AUDIT_SOURCE=')]
+    markers = [line.removeprefix('AUDIT_JSON=') for line in output.splitlines() if line.startswith('AUDIT_JSON=')]
+    if source != [source_fingerprint(root)] or len(markers) != 1:
+        raise ValueError('database audit is missing or was produced from different source files')
+    results = json.loads(markers[0])
+    if set(results) != {'sensors', 'events', 'combined'}:
+        raise ValueError('database audit must cover sensors, events, and combined')
+    counts = []
+    for mode, result in results.items():
+        count = result.get('compared')
+        if type(count) is not int or count <= 0 or result.get('changed') != []:
+            raise ValueError(f'database audit failed in mode {mode}')
+        counts.append(count)
+    if len(set(counts)) != 1:
+        raise ValueError('database audit modes compared different feature counts')
+    return results
+
+
+def db_worker(database):
     from ag_database import extract
-    os.environ['PGDATABASE']='hack_final_task2'
+    os.environ['PGDATABASE']=database
     with tempfile.TemporaryDirectory() as d: results=poison_audit(extract(Path(d)))
+    print('AUDIT_SOURCE='+source_fingerprint(),flush=True)
     print('AUDIT_JSON='+json.dumps(results),flush=True)
     return int(any(r['changed'] for r in results.values()))
 
 
 def main():
-    p=argparse.ArgumentParser(description=__doc__); p.add_argument('--regulation',type=Path,default=ROOT/'tech_regulation.txt'); p.add_argument('--zip',type=Path); p.add_argument('--report',type=Path,default=ROOT/'runs/release_check.json'); p.add_argument('--skip-db',action='store_true',help='local-only; still NOT a release pass'); p.add_argument('--db-timeout',type=int,default=1200); p.add_argument('--db-worker',action='store_true',help=argparse.SUPPRESS); a=p.parse_args()
-    if a.db_worker: return db_worker()
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--regulation', type=Path, default=ROOT / 'tech_regulation.txt')
+    p.add_argument('--zip', type=Path)
+    p.add_argument('--report', type=Path, default=ROOT / 'runs/release_check.json')
+    db_mode = p.add_mutually_exclusive_group()
+    db_mode.add_argument('--skip-db', action='store_true', help='local-only; still NOT a release pass')
+    db_mode.add_argument('--db-audit-log', type=Path, help='output from a completed, separately locked --db-worker')
+    db_mode.add_argument('--db-worker', action='store_true', help=argparse.SUPPRESS)
+    p.add_argument('--db-timeout', type=int, default=1200)
+    p.add_argument('--db', choices=('hack_final_task2',), default='hack_final_task2')
+    a = p.parse_args()
+    if a.db_worker: return db_worker(a.db)
     report={}
     def gate(name,fn):
         try: report[name]={'status':'PASS','details':fn()}
@@ -141,15 +179,15 @@ def main():
             return audit_zip(path)
         gate('archive',archive)
     if a.skip_db: report['poison_db']={'status':'SKIP','details':'real PostgreSQL audit explicitly skipped'}
+    elif a.db_audit_log:
+        gate('poison_db', lambda:check_db_audit_output(a.db_audit_log.read_text()))
     elif not all(os.environ.get(k) for k in ('PGHOST','PGUSER','PGPASSWORD')): report['poison_db']={'status':'FAIL','details':'missing PGHOST/PGUSER/PGPASSWORD; use read-only server environment'}
     else:
         def db():
             cp=subprocess.run([sys.executable,'-m','tools.release_check','--db-worker'],cwd=ROOT,capture_output=True,text=True,timeout=a.db_timeout)
-            marker=next((s for s in cp.stdout.splitlines() if s.startswith('AUDIT_JSON=')),None)
-            if not marker: raise RuntimeError('database audit did not complete; inspect connectivity/schema locally')
-            result=json.loads(marker.split('=',1)[1])
-            if cp.returncode or any(v['changed'] for v in result.values()): raise ValueError(json.dumps(result))
-            return result
+            if cp.returncode:
+                raise RuntimeError('database audit worker failed; inspect connectivity/schema locally')
+            return check_db_audit_output(cp.stdout)
         gate('poison_db',db)
     report['release_ready']=all(v['status']=='PASS' for v in report.values()); a.report.parent.mkdir(parents=True,exist_ok=True); a.report.write_text(json.dumps(report,ensure_ascii=False,indent=2),encoding='utf-8'); print(json.dumps(report,ensure_ascii=False,indent=2)); return int(not report['release_ready'])
 

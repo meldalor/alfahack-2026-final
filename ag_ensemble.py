@@ -917,6 +917,68 @@ def calibrate(p, y, w=None, max_rows: int = 100_000):
     return apply, float(np.exp(th[0]))
 
 
+def _fit_qwk_affine(y, expected, n_classes):
+    # Match the class mean and dispersion before tuning discrete cutoffs.
+    center_y, center_p = float(y.mean()), float(expected.mean())
+    relative_scale = float(np.clip(y.std() / max(float(expected.std()), 1e-8), 0.5, 4.0))
+    scales = [1.0, *np.clip(relative_scale * np.array([1.0, 0.70, 0.85, 1.15, 1.35]), 0.3, 5.0)]
+    best = (1.0, 0.0)
+    best_score = -np.inf
+    for scale in scales:
+        fixed = scale * expected
+        for offset in (0.0, -0.30, 0.30, -0.65, 0.65):
+            intercept = center_y - scale * center_p + offset
+            pred = np.clip(np.floor(fixed + intercept + 0.5), 0, n_classes - 1).astype(int)
+            val = label_score("qwk", y, pred, n_classes)
+            if np.isfinite(val) and val > best_score + 1e-12:
+                best, best_score = (float(scale), float(intercept)), val
+    return list(best)
+
+
+def choose_qwk_ordinal(y, mask, oof, plan, weight_power=1.0, seconds=4.0):
+    """Compare ordered posterior decoding with shrunk class weights on held-out CV folds."""
+    k = oof.shape[1]
+    if plan.mode != "cv" or plan.time_col or not 3 <= k <= 12 or not 300 <= mask.sum() <= 60_000:
+        return None
+    end = time.monotonic() + seconds
+    y = np.asarray(y)
+    expected = oof @ np.arange(k, dtype=float)
+    if np.unique(y[mask]).size < 3 or np.ptp(expected[mask]) <= 1e-8:
+        return None
+
+    comparisons = []
+    rng = np.random.default_rng(42)
+    for _, hold in plan.folds[:3]:
+        fit = mask.copy()
+        fit[hold] = False
+        tr, va = np.flatnonzero(fit), hold[mask[hold]]
+        if len(tr) < 150 or len(va) < 50 or np.unique(y[va]).size < 2:
+            continue
+        if len(tr) > 4000:
+            tr = np.sort(rng.choice(tr, 4000, replace=False))
+        affine = _fit_qwk_affine(y[tr], expected[tr], k)
+        weights = optimize_decision("qwk", y[tr], oof[tr]).get("weights", np.ones(k))
+        old = label_score("qwk", y[va], decide(oof[va], "qwk", {"weights": np.asarray(weights) ** weight_power}), k)
+        new = label_score("qwk", y[va], decide(oof[va], "qwk", {"ordinal_affine": affine}), k)
+        if np.isfinite(old) and np.isfinite(new):
+            comparisons.append((float(old), float(new)))
+        if time.monotonic() > end:
+            return None
+    if len(comparisons) < 2:
+        return None
+    old, new = np.array(comparisons).T
+    gains = new - old
+    if gains.mean() < 0.003 or (gains > 0).sum() <= len(gains) / 2:
+        return None
+
+    affine = _fit_qwk_affine(y[mask], expected[mask], k)
+    labels = decide(oof[mask], "qwk", {"ordinal_affine": affine})
+    return {"rule": "ordinal_affine", "ordinal_affine": affine,
+            "score": float(label_score("qwk", y[mask], labels, k)),
+            "ordinal_oof": float(new.mean()), "weighted_oof": float(old.mean()),
+            "meta_folds": len(comparisons)}
+
+
 def expected_rule(metric: str, p: np.ndarray, max_rows: int = 100_000):
     """Веса классов, при которых ожидаемая метрика на строках с вероятностями p максимальна (без меток)."""
     k = p.shape[1]

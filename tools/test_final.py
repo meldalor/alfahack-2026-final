@@ -1734,4 +1734,30 @@ class Pool5HarnessTests(unittest.TestCase):
         self.assertTrue(np.isfinite(a.to_numpy(dtype=float)).all())
         self.assertTrue(np.isfinite(b.to_numpy(dtype=float)).all())
 
+
+class OrdinalDecisionTests(unittest.TestCase):
+    def test_posterior_mean_decodes_intermediate_classes(self):
+        from ag_ensemble import choose_qwk_ordinal
+        from ag_metrics import decide
+        from ag_models import FoldPlan
+
+        y = np.tile(np.arange(5), 90)
+        p = np.zeros((len(y), 5))
+        p[:, 4] = y / 4
+        p[:, 0] = 1 - p[:, 4]
+        rows = np.arange(len(y))
+        folds = [(rows[rows % 3 != i], rows[rows % 3 == i]) for i in range(3)]
+        mask = np.ones(len(y), dtype=bool)
+        plan = FoldPlan(folds, "cv", mask)
+
+        rule = choose_qwk_ordinal(y, mask, p, plan, weight_power=0.5)
+        self.assertIsNotNone(rule)
+        self.assertGreater(rule["ordinal_oof"], rule["weighted_oof"])
+        np.testing.assert_array_equal(decide(p, "qwk", rule), y)
+        np.testing.assert_array_equal(decide(p, "accuracy", rule), np.argmax(p, axis=1))
+
+        self.assertIsNone(choose_qwk_ordinal(y, mask, np.eye(5)[y], plan))
+        self.assertIsNone(choose_qwk_ordinal(y, mask, p, FoldPlan(folds, "refit", mask, time_col="time")))
+
+
 if __name__=='__main__': unittest.main()

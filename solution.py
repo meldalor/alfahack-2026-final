@@ -22,7 +22,7 @@ import threading  # noqa: E402
 import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
 
-from ag_ensemble import (LabelShift, apply_zero_mape_hurdle, blend, choose_shrink_power, decide_on_test,  # noqa: E402
+from ag_ensemble import (LabelShift, apply_zero_mape_hurdle, blend, choose_qwk_ordinal, choose_shrink_power, decide_on_test,  # noqa: E402
                          finalize_classification, rank_blend, stack_blend)
 from ag_features import (causal_stream_features, cross_impute_outages, detect_time_split, entity_periods,  # noqa: E402
                          op_entity_history, prepare)
@@ -692,9 +692,12 @@ def final_stage(spec, prep, plan, X, Xt, y, cfg, researcher, writer, budget, wor
             np.save(work / "blend_test.npy", test)
         except Exception:
             pass
-        save_json(work / "final.json", {"oof_score": val, "choice": name, "weights": weights, "info": info,
-                                        "models": [{"name": r.name, "score": r.score, "iters": r.iters,
-                                                    "seconds": round(r.seconds, 1)} for r in results if r]})
+        report = {"oof_score": val, "choice": name, "weights": weights, "info": info,
+                  "models": [{"name": r.name, "score": r.score, "iters": r.iters,
+                              "seconds": round(r.seconds, 1)} for r in results if r]}
+        save_json(work / "final.json", report)
+        if spec.metric == "qwk" and spec.output_kind == "label":
+            state["qwk_source"] = (oof, test_adj, report)
 
     def left():
         return budget.left() - reserve
@@ -1077,6 +1080,18 @@ def final_stage(spec, prep, plan, X, Xt, y, cfg, researcher, writer, budget, wor
         fit_extra("cat", fit_cat, cat_kw)
         # CatBoost пропущен или закончил раньше — оставшееся время снова на сиды (UNSW-NB15: иначе ~45 минут простоя)
         seed_rounds(1.0)
+    if "qwk_source" in state and not getattr(state["label_shift"], "active", False) and HARD_LIMIT - elapsed() > 8:
+        oof, test, report = state["qwk_source"]
+        try:
+            valid = mask & np.isfinite(oof).all(axis=1)
+            ordinal = choose_qwk_ordinal(y, valid, oof, plan, weight_power=state["power"])
+            if ordinal is not None:
+                writer.write(test, decision=ordinal, note=f"порядковое правило QWK, OOF={ordinal['score']:.5f}")
+                info = {k: v for k, v in report["info"].items() if k != "class_weights"}
+                save_json(work / "final.json", {**report, "oof_score": ordinal["score"],
+                                                "info": {**info, "decision": ordinal}})
+        except Exception:
+            log_exc("choose_qwk_ordinal")
     # Zero-aware MAPE hurdle: при наличии точных нулей в таргете обнуляем прогноз там, где P(y=0) высока
     if (spec.task_type == "regression" and spec.metric == "mape" and state.get("best_oof") is not None
             and state.get("best_test") is not None and (np.abs(y) < 1e-12).mean() >= 0.01):

@@ -707,7 +707,7 @@ def final_stage(spec, prep, plan, X, Xt, y, cfg, researcher, writer, budget, wor
     if early is not None and row_w is None:
         results.append(early)
         publish(early.name)
-        if left() < 5.0:
+        if left() < 5.0 or (not researcher.constrained_fit and left() < 0.8 * early.seconds):
             return
 
     crossed = None

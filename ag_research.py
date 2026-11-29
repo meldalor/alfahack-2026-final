@@ -583,7 +583,7 @@ numpy as np are available. Fix this error and any similar problems; keep all oth
         s, r = self.evaluate(X, self.cfg, "baseline", time_limit=limit, Xt=Xt,
                              share_budget=self.constrained_fit)
         if (self.sub is None and s is not None and np.isfinite(s) and r.test is not None
-                and self.constrained_fit):
+                and (self.constrained_fit or self.budget.left() < max(8.0, r.seconds))):
             self.baseline_result = r
         if on_result is not None and r.test is not None:
             try:

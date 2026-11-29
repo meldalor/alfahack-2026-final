@@ -200,16 +200,17 @@ class FinalTests(unittest.TestCase):
         y = X.x.to_numpy()
         plan = make_plan(X, y, "regression", n_folds=3)
         spec = TaskSpec("", "", "id", "y", task_type="regression", metric="mae")
-        candidate = FitResult("baseline", y.copy(), y[:4].copy(), 0.0, [0.0] * 3, [1] * 3, None, 0.1)
-        researcher = SimpleNamespace(eval_times=[0.1], baseline_result=candidate)
-        writer = Mock()
-        with tempfile.TemporaryDirectory() as work:
-            final_stage(spec, SimpleNamespace(), plan, X, Xt, y, ModelConfig(), researcher,
-                        writer, Budget(elapsed() - 1.0), Path(work), X)
-            report = json.loads((Path(work) / "final.json").read_text())
-        self.assertEqual(report["choice"], "baseline")
-        self.assertEqual(report["oof_score"], 0.0)
-        np.testing.assert_array_equal(writer.write.call_args.args[0], y[:4])
+        candidate = FitResult("baseline", y.copy(), y[:4].copy(), 0.0, [0.0] * 3, [1] * 3, None, 50.0)
+        researcher = SimpleNamespace(eval_times=[50.0], baseline_result=candidate, constrained_fit=False)
+        for remaining in (-1.0, 25.0):
+            with self.subTest(remaining=remaining), tempfile.TemporaryDirectory() as work:
+                writer = Mock()
+                final_stage(spec, SimpleNamespace(), plan, X, Xt, y, ModelConfig(), researcher,
+                            writer, Budget(elapsed() + remaining), Path(work), X)
+                report = json.loads((Path(work) / "final.json").read_text())
+                self.assertEqual(report["choice"], "baseline")
+                self.assertEqual(report["oof_score"], 0.0)
+                np.testing.assert_array_equal(writer.write.call_args.args[0], y[:4])
 
     def test_research_feature_names_are_safe_and_collision_free(self):
         from ag_research import safe_block_names

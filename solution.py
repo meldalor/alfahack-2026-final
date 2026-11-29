@@ -28,8 +28,8 @@ from ag_features import (causal_stream_features, cross_impute_outages, detect_ti
                          op_entity_history, prepare)
 from ag_llm import LLM  # noqa: E402
 from ag_metrics import PROBA_METRICS, RANK_METRICS, TUNABLE, better, decide, direction, oof_score, score  # noqa: E402
-from ag_models import (FitResult, ModelConfig, adversarial_scores, fit_cat, fit_et, fit_hgb, fit_lgb, fit_linear,  # noqa: E402
-                       fit_mlp, fit_xgb, make_plan, safe_fit)
+from ag_models import (FitResult, ModelConfig, adversarial_scores, fit_cat, fit_crossed_cats,  # noqa: E402
+                       fit_et, fit_hgb, fit_lgb, fit_linear, fit_mlp, fit_xgb, make_plan, safe_fit)
 from ag_research import Researcher  # noqa: E402
 from ag_task import build_spec, find_files, llm_refine_spec, read_table  # noqa: E402
 from ag_utils import Budget, atomic_write_text, elapsed, log, log_exc, pick_threads, save_json, setup_log, short  # noqa: E402
@@ -351,6 +351,7 @@ def solve_target(spec, train, test, llm, hints, budget, writer, work, rel_meta=N
     y = prep.y
     log(f"признаков {prep.X.shape[1]}, категориальных {len(prep.cat_cols)}, текстовых {len(prep.text_cols)}")
     time_col = detect_time_split(prep.X, prep.Xt, prep.cat_cols)
+    prep.time_col = time_col
     if time_col:
         log(f"обнаружен временной сплит по {time_col}: тест целиком позже обучения")
     plan = make_plan(prep.X, y, spec.task_type, time_col=time_col)
@@ -702,6 +703,21 @@ def final_stage(spec, prep, plan, X, Xt, y, cfg, researcher, writer, budget, wor
     def left():
         return budget.left() - reserve
 
+    crossed = None
+    ref = researcher.best_score
+    if (left() > 12 and prep.time_col is None and spec.task_type == "binary"
+            and spec.metric in RANK_METRICS and ref is not None and np.isfinite(ref)):
+        candidate = safe_fit(fit_crossed_cats, prep.X, y, prep.Xt, plan, spec, cfg, N_JOBS,
+                             min(60.0, left() * 0.35))
+        chance = 0.5 if spec.metric == "roc_auc" else float(np.mean(y))
+        if candidate is not None and candidate.score >= chance + 0.95 * max(0.0, ref - chance):
+            log(f"{candidate.name}: {spec.metric}={candidate.score:.5f} за {candidate.seconds:.1f}s")
+            if better(candidate.score, ref, spec.metric):
+                results.append(candidate)
+                publish(candidate.name)
+            else:
+                crossed = candidate
+
     big = len(X) > 300_000
     lr_main = 0.05 if big else 0.03
     bounded = researcher.constrained_fit
@@ -727,6 +743,8 @@ def final_stage(spec, prep, plan, X, Xt, y, cfg, researcher, writer, budget, wor
                      name="lgb_main", share_budget=bounded)
         if r is not None:
             log(f"lgb_main: {spec.metric}={r.score:.5f} итерации={r.iters} за {r.seconds:.0f}s")
+            if crossed is not None and r.test is not None and np.isfinite(r.oof[mask]).all():
+                results.append(crossed)
             results.append(r)
             publish("lgb_main")
     # 4.1б та же конфигурация с шагом из исследования: дёшево и иногда лучше на сдвинутых данных

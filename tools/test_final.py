@@ -1770,4 +1770,44 @@ class OrdinalDecisionTests(unittest.TestCase):
         self.assertIsNone(choose_qwk_ordinal(y, mask, p, FoldPlan(folds, "refit", mask, time_col="time")))
 
 
+class CrossedCategoryTests(unittest.TestCase):
+    def test_train_only_dictionaries_back_off_for_unseen_pairs(self):
+        from ag_models import _crossed_cat_matrix
+
+        train = pd.DataFrame({
+            "left": pd.Categorical(["a", "a", "b", "b"], categories=["a", "b", "never_observed"]),
+            "right": [1, 1, 2, 2],
+        })
+        train = pd.concat([train.assign(right=train["right"] + k * 2) for k in range(4)], ignore_index=True)
+        test = pd.DataFrame({
+            "left": ["a", "never_observed", "a"],
+            "right": [1, 1, 2],
+        })
+        a, b = _crossed_cat_matrix(train, test, ["left", "right"])
+        self.assertEqual(a.shape[1], 18)
+        self.assertEqual(b.getnnz(axis=1).tolist(), [3, 1, 2])
+
+    def test_recurring_integer_pairs_are_learned_and_temporal_tasks_skip(self):
+        from ag_models import ModelConfig, _crossed_cat_columns, fit_crossed_cats
+
+        rng = np.random.default_rng(4)
+        left = np.tile(np.repeat(np.arange(96), 24), 8)
+        right = np.tile(np.arange(24), 96 * 8)
+        X = pd.DataFrame({"a": left, "b": right, "sequence": np.arange(len(left)), "continuous": rng.normal(size=len(left))})
+        labels = rng.integers(0, 2, size=(96, 24))
+        y = labels[left, right]
+        self.assertEqual(_crossed_cat_columns(X), ["a", "b"])
+        Xt = X.iloc[:4].copy()
+        Xt.loc[3, ["a", "b"]] = [999, 999]
+        plan = make_plan(X, y, "binary", n_folds=3)
+        spec = TaskSpec("", "", task_type="binary", metric="roc_auc", classes=[0, 1])
+        result = fit_crossed_cats(X, y, Xt, plan, spec, ModelConfig(), 1, 5)
+        self.assertIsNotNone(result)
+        self.assertGreater(result.score, 0.94)
+        self.assertTrue(np.isfinite(result.test).all())
+        np.testing.assert_allclose(result.test.sum(1), 1)
+        plan.time_col = "sequence"
+        self.assertIsNone(fit_crossed_cats(X, y, Xt, plan, spec, ModelConfig(), 1, 5))
+
+
 if __name__=='__main__': unittest.main()

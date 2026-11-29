@@ -755,6 +755,105 @@ def fit_linear(X, y, Xt, plan: FoldPlan, spec, cfg: ModelConfig, n_jobs: int, ti
     return _finish(name, oof, test, plan, spec, y, [1] * len(plan.folds), [], t0, cfg)
 
 
+def _crossed_cat_columns(X):
+    """Choose recurring categorical values using only the fitting rows."""
+    from ag_features import _DERIVED_PFX, _DERIVED_SFX
+
+    cols = []
+    for c, s in X.items():
+        if str(c).startswith(_DERIVED_PFX) or str(c).endswith(_DERIVED_SFX):
+            continue
+        if pd.api.types.is_numeric_dtype(s) and not pd.api.types.is_bool_dtype(s):
+            values = s.dropna().to_numpy()
+            if not len(values) or not np.isfinite(values).all() or not (values == np.rint(values)).all():
+                continue
+        count = s.value_counts(dropna=True)
+        count = count[count > 0].to_numpy()
+        if not 2 <= len(count) <= min(25000, max(2, len(X) // 2)):
+            continue
+        repeated = count[count >= 2]
+        if repeated.sum() < 0.65 * len(X):
+            continue
+        p = repeated / repeated.sum()
+        diversity = float(np.exp(-np.sum(p * np.log(p))))
+        cols.append((diversity, c))
+    cols.sort(key=lambda item: -item[0])
+    if len(cols) < 2 or cols[0][0] < 64 or cols[1][0] < 16:
+        return []
+    return [c for _, c in cols[:10]]
+
+
+def _crossed_cat_matrix(train, predict, cols):
+    """Encode main effects and recurring pairs with training-only dictionaries."""
+    from itertools import combinations
+    from scipy.sparse import csr_matrix, hstack
+
+    train_codes, predict_codes = [], []
+    train_blocks, predict_blocks = [], []
+
+    def matrix(codes, width, scale=1.0):
+        rows = np.flatnonzero(codes >= 0)
+        return csr_matrix((np.full(len(rows), scale, np.float32), (rows, codes[rows])),
+                          shape=(len(codes), width))
+
+    for c in cols:
+        a, values = pd.factorize(train[c], sort=False)
+        b = pd.Index(values).get_indexer(predict[c])
+        train_codes.append(a)
+        predict_codes.append(b)
+        train_blocks.append(matrix(a, len(values)))
+        predict_blocks.append(matrix(b, len(values)))
+
+    pairs = []
+    for i, j in combinations(range(len(cols)), 2):
+        a, b = train_codes[i], train_codes[j]
+        width = train_blocks[j].shape[1]
+        valid = (a >= 0) & (b >= 0)
+        keys, counts = np.unique(a[valid] * width + b[valid], return_counts=True)
+        keep = counts >= 2
+        cover = counts[keep].sum() / len(train)
+        if keep.sum() >= 8 and cover >= 0.25:
+            pairs.append((cover, i, j, width, keys[keep]))
+
+    for _, i, j, width, keys in sorted(pairs, key=lambda pair: -pair[0])[:16]:
+        key_index = pd.Index(keys)
+        for codes, blocks in ((train_codes, train_blocks), (predict_codes, predict_blocks)):
+            a, b = codes[i], codes[j]
+            joint = np.where((a >= 0) & (b >= 0), a * width + b, -1)
+            blocks.append(matrix(key_index.get_indexer(joint), len(keys), scale=0.75))
+    return hstack(train_blocks, format="csr"), hstack(predict_blocks, format="csr")
+
+
+def fit_crossed_cats(X, y, Xt, plan: FoldPlan, spec, cfg: ModelConfig, n_jobs: int, time_limit: float,
+                     name: str = "crossed_cats") -> FitResult | None:
+    """Regularized main and pair effects for recurring high-cardinality identifiers."""
+    from sklearn.linear_model import LogisticRegression
+
+    if (plan.time_col is not None or plan.mode != "cv" or Xt is None or not 240 <= len(X) <= 100_000
+            or X.shape[1] > 160 or len(Xt) > 100_000 or spec.task_type != "binary"
+            or spec.metric not in ("average_precision", "roc_auc")):
+        return None
+    t0 = time.time()
+    oof = np.full((len(X), 2), np.nan)
+    test = []
+    for tr, va in plan.folds:
+        if time.time() - t0 >= time_limit:
+            return None
+        train = X.iloc[tr]
+        cols = _crossed_cat_columns(train)
+        if not cols or len(np.unique(y[tr])) != 2:
+            return None
+        predict = pd.concat([X.iloc[va][cols], Xt[cols]], ignore_index=True)
+        a, b = _crossed_cat_matrix(train, predict, cols)
+        row_weight = None if plan.row_weight is None else plan.row_weight[tr]
+        w = sample_weights(y[tr], spec.task_type, cfg, row_weight=row_weight)
+        model = LogisticRegression(C=0.8, solver="liblinear", max_iter=80, tol=1e-3)
+        out = model.fit(a, y[tr], sample_weight=w).predict_proba(b)
+        oof[va] = out[:len(va)]
+        test.append(out[len(va):])
+    return _finish(name, oof, test, plan, spec, y, [1] * len(plan.folds), [], t0, cfg)
+
+
 # ---------------------------------------------------------------- HistGradientBoosting & Tabular MLP
 
 

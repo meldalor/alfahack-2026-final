@@ -732,6 +732,52 @@ def prepare(train: pd.DataFrame, test: pd.DataFrame, spec) -> Prepared:
     Xt = Xt.drop(columns=[c for c in dropped if c in Xt.columns])
     final_cats = [c for c in final_cats if c in X.columns]
 
+    # Построчная статистика для широких числовых матриц (>=150 сырых числовых колонок, строго построчно -> 0 утечек)
+    cat_set_w = set(final_cats)
+    wide_num = [c for c in X.columns if c not in cat_set_w and pd.api.types.is_numeric_dtype(X[c])
+                and "__" not in str(c)]
+    if len(wide_num) >= 150:
+        def _wide_stats(df_w: pd.DataFrame) -> pd.DataFrame:
+            n_r = len(df_w)
+            n_c = len(wide_num)
+            out_w = {k: np.zeros(n_r, dtype=np.float32) for k in (
+                "row__nnz_frac", "row__zero_frac", "row__mean_nz", "row__std_nz",
+                "row__max", "row__min", "row__q90", "row__log_abssum")}
+            chunk = 16_384
+            for st in range(0, n_r, chunk):
+                en = min(st + chunk, n_r)
+                mat = df_w[wide_num].iloc[st:en].to_numpy(dtype=np.float32, copy=False)
+                fin = np.isfinite(mat)
+                nz = fin & (np.abs(mat) > 1e-12)
+                zr = fin & (~nz)
+                n_nz = nz.sum(axis=1).astype(np.float32)
+                n_fin = np.maximum(fin.sum(axis=1).astype(np.float32), 1.0)
+                out_w["row__nnz_frac"][st:en] = n_nz / float(n_c)
+                out_w["row__zero_frac"][st:en] = zr.sum(axis=1).astype(np.float32) / float(n_c)
+                mat_z = np.where(nz, mat, 0.0)
+                sum_nz = mat_z.sum(axis=1, dtype=np.float64)
+                mean_nz = np.where(n_nz > 0, sum_nz / np.maximum(n_nz, 1.0), 0.0)
+                out_w["row__mean_nz"][st:en] = mean_nz.astype(np.float32)
+                diff2 = np.where(nz, (mat_z - mean_nz[:, None]) ** 2, 0.0).sum(axis=1, dtype=np.float64)
+                out_w["row__std_nz"][st:en] = np.sqrt(np.where(n_nz > 1, diff2 / np.maximum(n_nz, 1.0), 0.0)).astype(np.float32)
+                mat_hi = np.where(fin, mat, -np.inf)
+                mat_lo = np.where(fin, mat, np.inf)
+                rmax = mat_hi.max(axis=1)
+                rmin = mat_lo.min(axis=1)
+                out_w["row__max"][st:en] = np.where(np.isfinite(rmax), rmax, 0.0).astype(np.float32)
+                out_w["row__min"][st:en] = np.where(np.isfinite(rmin), rmin, 0.0).astype(np.float32)
+                mat_f0 = np.where(fin, mat, 0.0)
+                out_w["row__q90"][st:en] = np.quantile(mat_f0, 0.90, axis=1).astype(np.float32)
+                out_w["row__log_abssum"][st:en] = np.log1p(np.abs(mat_z).sum(axis=1, dtype=np.float64)).astype(np.float32)
+            return pd.DataFrame(out_w, index=df_w.index)
+
+        ws_tr, ws_te = _wide_stats(X), _wide_stats(Xt)
+        keep_ws = [c for c in ws_tr.columns if ws_tr[c].nunique(dropna=False) > 1]
+        if keep_ws:
+            X = pd.concat([X, ws_tr[keep_ws]], axis=1)
+            Xt = pd.concat([Xt, ws_te[keep_ws]], axis=1)
+            log(f"wide row-stats ({len(wide_num)} кол.): +{len(keep_ws)} построчных признаков")
+
     # безопасные имена: LightGBM/XGBoost падают на [ ] { } : , " < > в именах признаков
     rename, used = {}, set()
     for c in X.columns:
@@ -743,8 +789,17 @@ def prepare(train: pd.DataFrame, test: pd.DataFrame, spec) -> Prepared:
     X = X.rename(columns=rename)
     Xt = Xt.rename(columns=rename)
     final_cats = [rename.get(c, c) for c in final_cats]
-    text_cols = [rename.get(c, c) for c in text_cols]
-    raw_text = {rename.get(k, k): v for k, v in raw_text.items()}
+    raw_rename, used_txt = {}, set()
+    for k in list(raw_text.keys()) + list(text_cols):
+        if k in raw_rename:
+            continue
+        safe = rename.get(k) or (re.sub(r"[^\w]+", "_", str(k)).strip("_") or "txt")
+        while safe in used_txt:
+            safe += "_"
+        used_txt.add(safe)
+        raw_rename[k] = safe
+    text_cols = [raw_rename.get(c, c) for c in text_cols]
+    raw_text = {raw_rename.get(k, k): v for k, v in raw_text.items()}
 
     prep = Prepared(X=X, Xt=Xt, y=y, cat_cols=final_cats, text_cols=text_cols, raw_text=raw_text)
     prep.info = {"n_train": len(X), "n_test": len(Xt), "n_features": X.shape[1], "cat_cols": final_cats,
@@ -1070,8 +1125,10 @@ def entity_key_candidates(X: pd.DataFrame, time_col: str, cat_cols, extra=None, 
     return out
 
 
-def op_text_oof(raw_text: dict, y, task_type: str, n_classes: int, n_jobs: int = 1, seed: int = 0, periods=None):
+def op_text_oof(raw_text: dict, y, task_type: str, n_classes: int, n_jobs: int = 1, seed: int = 0,
+                periods=None, time_limit: float | None = None):
     """TF-IDF + линейная модель по каждому тексту: OOF-прогнозы для train и прогноз для test как признаки."""
+    import time as _time
     from scipy import sparse
     from sklearn.feature_extraction.text import TfidfVectorizer
     from sklearn.linear_model import LogisticRegression, Ridge
@@ -1079,7 +1136,12 @@ def op_text_oof(raw_text: dict, y, task_type: str, n_classes: int, n_jobs: int =
 
     out_a, out_b = {}, {}
     y = np.asarray(y)
-    for name, (sa, sb) in raw_text.items():
+    deadline = (_time.time() + float(time_limit)) if time_limit is not None else None
+    tight = (time_limit is not None and float(time_limit) < 45.0) or n_classes >= 10
+    items = sorted(raw_text.items(), key=lambda kv: -float(kv[1][0].astype(str).str.len().sum()))
+    for col_idx, (name, (sa, sb)) in enumerate(items):
+        if deadline is not None and _time.time() > deadline and col_idx > 0:
+            break
         sa_s = sa.astype(str)
         sb_s = sb.astype(str)
         if periods is not None:
@@ -1090,19 +1152,21 @@ def op_text_oof(raw_text: dict, y, task_type: str, n_classes: int, n_jobs: int =
                 raise ValueError("Text periods must align with target rows")
             total_chars = float(sa_s.str.len().sum())
             big = len(sa_s) > 120_000 or total_chars > 5e7
-            use_char = len(sa_s) <= 40_000 and total_chars <= 6e6
+            use_char = (not tight) and len(sa_s) <= 40_000 and total_chars <= 6e6
+            max_wf = 30_000 if tight else (80_000 if not big else 50_000)
+            lr_it = 45 if (tight and n_classes >= 10) else (80 if (tight or big) else 150)
             if task_type == "regression":
                 mk = lambda: Ridge(alpha=3.0)  # noqa: E731
                 k_out = 1
             else:
-                mk = lambda: LogisticRegression(C=4.0, max_iter=150 if not big else 80, n_jobs=n_jobs)  # noqa: E731
+                mk = lambda: LogisticRegression(C=4.0, max_iter=lr_it, n_jobs=n_jobs)  # noqa: E731
                 k_out = 1 if n_classes == 2 else n_classes
             folds = [(np.flatnonzero(per < value), np.flatnonzero(per == value))
                      for value in np.sort(np.unique(per[np.isfinite(per)]))]
 
             def _fit_transform_pair(tr_texts, ev_texts):
-                w = TfidfVectorizer(ngram_range=(1, 2), min_df=2 if not big else 5,
-                                    max_features=80_000 if not big else 50_000, sublinear_tf=True, dtype=np.float32)
+                w = TfidfVectorizer(ngram_range=(1, 2), min_df=2 if not (big or tight) else 5,
+                                    max_features=max_wf, sublinear_tf=True, dtype=np.float32)
                 tr_m = [w.fit_transform(tr_texts)]
                 ev_m = [w.transform(ev_texts)]
                 if use_char:
@@ -1132,8 +1196,14 @@ def op_text_oof(raw_text: dict, y, task_type: str, n_classes: int, n_jobs: int =
                 return p[:, 1:] if n_classes == 2 else p
 
             oof = np.full((len(sa_s), k_out), 0.0 if task_type == "regression" else 1 / n_classes)
+            aborted = False
             for tr, va in folds:
+                if deadline is not None and _time.time() > deadline:
+                    aborted = True
+                    break
                 oof[va] = _pred_causal(tr, sa_s.iloc[va])
+            if aborted:
+                break
             tp = _pred_causal(np.arange(len(y)), sb_s)
             for j in range(k_out):
                 out_a[f"{name}__tfidf{j}"] = oof[:, j].astype("float32")
@@ -1143,11 +1213,14 @@ def op_text_oof(raw_text: dict, y, task_type: str, n_classes: int, n_jobs: int =
         both = pd.concat([sa_s, sb_s], ignore_index=True)
         total_chars = float(both.str.len().sum())
         big = len(both) > 120_000 or total_chars > 5e7
-        use_char = len(both) <= 40_000 and total_chars <= 6e6
+        use_char = (not tight) and len(both) <= 40_000 and total_chars <= 6e6
+        max_wf = 30_000 if tight else (80_000 if not big else 50_000)
+        lr_it = 45 if (tight and n_classes >= 10) else (80 if (tight or big) else 150)
+        n_sp = 3 if tight else 5
         k_out = 1 if (task_type == "regression" or n_classes == 2) else n_classes
         try:
-            word = TfidfVectorizer(ngram_range=(1, 2), min_df=2 if not big else 5,
-                                   max_features=80_000 if not big else 50_000, sublinear_tf=True, dtype=np.float32)
+            word = TfidfVectorizer(ngram_range=(1, 2), min_df=2 if not (big or tight) else 5,
+                                   max_features=max_wf, sublinear_tf=True, dtype=np.float32)
             mats = [word.fit_transform(both)]
             if use_char:
                 # символьные n-граммы ловят опечатки и морфологию на коротких/средних текстах (<= 6M символов)
@@ -1164,10 +1237,10 @@ def op_text_oof(raw_text: dict, y, task_type: str, n_classes: int, n_jobs: int =
         A, B = M[: len(sa)], M[len(sa):]
         if task_type == "regression":
             mk = lambda: Ridge(alpha=3.0)  # noqa: E731
-            folds = KFold(5, shuffle=True, random_state=seed).split(A)
+            folds = KFold(n_sp, shuffle=True, random_state=seed).split(A)
         else:
-            mk = lambda: LogisticRegression(C=4.0, max_iter=150 if not big else 80, n_jobs=n_jobs)  # noqa: E731
-            folds = StratifiedKFold(5, shuffle=True, random_state=seed).split(A, y)
+            mk = lambda: LogisticRegression(C=4.0, max_iter=lr_it, n_jobs=n_jobs)  # noqa: E731
+            folds = StratifiedKFold(n_sp, shuffle=True, random_state=seed).split(A, y)
 
         def predict_from(tr, target):
             if not len(tr):
@@ -1184,12 +1257,20 @@ def op_text_oof(raw_text: dict, y, task_type: str, n_classes: int, n_jobs: int =
             return p[:, 1:] if n_classes == 2 else p
 
         oof = np.full((A.shape[0], k_out), 0.0 if task_type == "regression" else 1 / n_classes)
+        aborted = False
         for tr, va in folds:
+            if deadline is not None and _time.time() > deadline:
+                aborted = True
+                break
             oof[va] = predict_from(tr, A[va])
+        if aborted:
+            break
         tp = predict_from(np.arange(len(y)), B)
         for j in range(k_out):
             out_a[f"{name}__tfidf{j}"] = oof[:, j].astype("float32")
             out_b[f"{name}__tfidf{j}"] = tp[:, j].astype("float32")
+    if not out_a:
+        return None
     return pd.DataFrame(out_a), pd.DataFrame(out_b)
 
 

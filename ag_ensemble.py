@@ -538,20 +538,72 @@ def stack_blend(results, y, mask, spec, plan=None):
             meta_folds = list(KFold(5, shuffle=True, random_state=42).split(idx))
 
     if spec.task_type == "regression":
+        from sklearn.linear_model import HuberRegressor, RidgeCV
+
         M_oof = np.column_stack([np.asarray(r.oof[idx], dtype=float).reshape(-1) for r in usable])
         M_test = np.column_stack([np.asarray(r.test, dtype=float).reshape(-1) for r in usable])
         if not (np.isfinite(M_oof).all() and np.isfinite(M_test).all()):
             return None
         y_lo, y_hi = float(np.nanmin(y)), float(np.nanmax(y))
+        cands = []
+
+        # Кандидат 1: неотрицательный симплекс на исходной шкале
         mo = np.full(len(y), np.nan, dtype=float)
         for tr, va in meta_folds:
             w_f = _simplex_reg_weights(M_oof[tr], ym[tr], spec.metric)
             mo[idx[va]] = np.clip(M_oof[va] @ w_f, y_lo, y_hi)
         w_full = _simplex_reg_weights(M_oof, ym, spec.metric)
         mt = np.clip(M_test @ w_full, y_lo, y_hi)
-        weights = {r.name: round(float(c), 3) for r, c in zip(usable, w_full) if c >= 0.005}
-        return {"weights": weights, "oof": mo, "test": mt,
-                "score": score(spec.metric, spec.task_type, y[mask], mo[mask])}
+        s1 = score(spec.metric, spec.task_type, y[mask], mo[mask])
+        cands.append((s1, mo, mt, {r.name: round(float(c), 3) for r, c in zip(usable, w_full) if c >= 0.005}))
+
+        # Кандидат 2: log1p-симплекс для RMSLE/MAPE при неотрицательных прогнозах
+        if spec.metric in ("rmsle", "mape") and float(M_oof.min()) >= 0.0 and float(M_test.min()) >= 0.0 and y_lo >= 0.0:
+            L_oof = np.log1p(M_oof)
+            L_test = np.log1p(M_test)
+            ly = np.log1p(np.clip(ym, 0.0, None))
+            mo_l = np.full(len(y), np.nan, dtype=float)
+            for tr, va in meta_folds:
+                wl = _simplex_reg_weights(L_oof[tr], ly[tr], "rmse" if spec.metric == "rmsle" else "mae")
+                mo_l[idx[va]] = np.clip(np.expm1(L_oof[va] @ wl), y_lo, y_hi)
+            wl_full = _simplex_reg_weights(L_oof, ly, "rmse" if spec.metric == "rmsle" else "mae")
+            mt_l = np.clip(np.expm1(L_test @ wl_full), y_lo, y_hi)
+            sl = score(spec.metric, spec.task_type, y[mask], mo_l[mask])
+            if np.isfinite(sl):
+                cands.append((sl, mo_l, mt_l, {r.name: round(float(c), 3) for r, c in zip(usable, wl_full) if c >= 0.005}))
+
+        # Кандидат 3: регуляризованный L1/Huber (для MAE/MAPE) или RidgeCV (для RMSE/R2) мета-регрессор
+        if len(idx) >= 500 and len(usable) <= 25:
+            try:
+                use_huber = spec.metric in ("mae", "medae", "smape", "mape")
+                mo_m = np.full(len(y), np.nan, dtype=float)
+                ok_m = True
+                for tr, va in meta_folds:
+                    mu_m = M_oof[tr].mean(0)
+                    sd_m = np.maximum(M_oof[tr].std(0), 1e-6)
+                    Ztr = (M_oof[tr] - mu_m) / sd_m
+                    Zva = (M_oof[va] - mu_m) / sd_m
+                    if use_huber:
+                        reg = HuberRegressor(alpha=15.0, epsilon=1.2, max_iter=300)
+                    else:
+                        reg = RidgeCV(alphas=np.logspace(0, 4, 9))
+                    reg.fit(Ztr, ym[tr])
+                    mo_m[idx[va]] = np.clip(reg.predict(Zva), y_lo, y_hi)
+                mu_f = M_oof.mean(0)
+                sd_f = np.maximum(M_oof.std(0), 1e-6)
+                reg_f = HuberRegressor(alpha=15.0, epsilon=1.2, max_iter=300) if use_huber else RidgeCV(alphas=np.logspace(0, 4, 9))
+                reg_f.fit((M_oof - mu_f) / sd_f, ym)
+                mt_m = np.clip(reg_f.predict((M_test - mu_f) / sd_f), y_lo, y_hi)
+                sm = score(spec.metric, spec.task_type, y[mask], mo_m[mask])
+                if ok_m and np.isfinite(sm):
+                    cf = np.abs(reg_f.coef_ / sd_f)
+                    cf_s = max(float(cf.sum()), 1e-12)
+                    cands.append((sm, mo_m, mt_m, {r.name: round(float(c / cf_s), 3) for r, c in zip(usable, cf) if c / cf_s >= 0.005}))
+            except Exception:
+                pass
+
+        best_c = min(cands, key=lambda c: c[0]) if direction(spec.metric) == "min" else max(cands, key=lambda c: c[0])
+        return {"weights": best_c[3], "oof": best_c[1], "test": best_c[2], "score": best_c[0]}
 
     P_oof = [np.clip(np.asarray(r.oof[idx], dtype=float), 1e-7, 1.0) for r in usable]
     P_test = [np.clip(np.asarray(r.test, dtype=float), 1e-7, 1.0) for r in usable]
@@ -589,7 +641,179 @@ def stack_blend(results, y, mask, spec, plan=None):
     mt = sum(wi * p for wi, p in zip(w_full, P_test) if wi > 0)
     mt = mt / np.maximum(mt.sum(1, keepdims=True), 1e-12)
     weights = {r.name: round(float(c), 3) for r, c in zip(usable, w_full) if c >= 0.005}
-    return {"weights": weights, "oof": mo, "test": mt, "score": None}
+    best_out = {"weights": weights, "oof": mo, "test": mt, "score": None}
+
+    # Кандидат 2 для классификации: Log-Odds + Normal-Quantile Rank Logistic Meta-Stacker (строго вложенный OOF)
+    if len(idx) >= 400 and n_classes <= 12 and len(usable) <= 15:
+        try:
+            from scipy.special import logit, ndtri
+            from scipy.stats import rankdata
+            from sklearn.linear_model import LogisticRegression
+
+            def _meta_X(p_list, is_bin: bool):
+                cols_m = []
+                for p in p_list:
+                    pc = np.clip(p, 1e-6, 1.0 - 1e-6)
+                    if is_bin:
+                        p1 = pc[:, 1]
+                        cols_m.append(logit(p1))
+                        rk = rankdata(p1) / (len(p1) + 1.0)
+                        cols_m.append(ndtri(np.clip(rk, 1e-4, 1.0 - 1e-4)))
+                    else:
+                        lg = np.log(pc)
+                        cols_m.append(lg - lg.mean(axis=1, keepdims=True))
+                return np.column_stack(cols_m) if is_bin else np.hstack(cols_m)
+
+            is_bin = (n_classes == 2)
+            Zm_oof = _meta_X(P_oof, is_bin)
+            Zm_test = _meta_X(P_test, is_bin)
+            mo_lr = np.full((len(y), n_classes), np.nan, dtype=float)
+            ok_lr = True
+            for tr, va in meta_folds:
+                if len(np.unique(ym[tr])) < n_classes:
+                    ok_lr = False
+                    break
+                mu_z = Zm_oof[tr].mean(0)
+                sd_z = np.maximum(Zm_oof[tr].std(0), 1e-6)
+                clf = LogisticRegression(C=0.25, max_iter=200, solver="lbfgs")
+                clf.fit((Zm_oof[tr] - mu_z) / sd_z, ym[tr].astype(int))
+                pr_v = np.zeros((len(va), n_classes), dtype=float)
+                pr_v[:, clf.classes_.astype(int)] = clf.predict_proba((Zm_oof[va] - mu_z) / sd_z)
+                mo_lr[idx[va]] = pr_v
+            if ok_lr and not np.isnan(mo_lr[idx]).any():
+                s_base = _eval(spec, metric, y, mo, plan=use_p, mask=mask)
+                s_lr = _eval(spec, metric, y, mo_lr, plan=use_p, mask=mask)
+                sign_c = 1.0 if direction(metric) == "max" else -1.0
+                if np.isfinite(s_lr) and sign_c * (s_lr - s_base) > 1e-5:
+                    mu_f = Zm_oof.mean(0)
+                    sd_f = np.maximum(Zm_oof.std(0), 1e-6)
+                    clf_f = LogisticRegression(C=0.25, max_iter=200, solver="lbfgs")
+                    clf_f.fit((Zm_oof - mu_f) / sd_f, ym.astype(int))
+                    mt_lr = np.zeros((len(P_test[0]), n_classes), dtype=float)
+                    mt_lr[:, clf_f.classes_.astype(int)] = clf_f.predict_proba((Zm_test - mu_f) / sd_f)
+                    # Условные доли важности семейств по норме коэффициентов мета-логистики
+                    coef = np.abs(clf_f.coef_)
+                    blk = 2 if is_bin else n_classes
+                    w_m = np.array([float(coef[:, j * blk:(j + 1) * blk].sum()) for j in range(len(usable))])
+                    w_m = w_m / max(w_m.sum(), 1e-12)
+                    best_out = {"weights": {r.name: round(float(c), 3) for r, c in zip(usable, w_m) if c >= 0.005},
+                                "oof": mo_lr, "test": mt_lr, "score": None}
+        except Exception:
+            pass
+    return best_out
+
+
+def context_blend(results, y, mask, spec, X: pd.DataFrame | None = None, Xt: pd.DataFrame | None = None, plan=None):
+    """Инвариантный Uncertainty-Gated Context Router w(x) = softmax(a + B @ c(x)) строго на вложенном OOF.
+    Использует ТОЛЬКО 3 доменно-инвариантных мета-признака: кросс-семейное разногласие std(p_k),
+    амплитуду/энтропию среднего прогноза и долю пропусков в строке. Принимается только при доказанном
+    приросте >= 0.15% над скалярным симплексом."""
+    from scipy.optimize import minimize
+    from sklearn.model_selection import KFold
+
+    usable = [r for r in results if r is not None and r.test is not None
+              and not np.isnan(r.oof[mask]).reshape(int(mask.sum()), -1).any() and np.isfinite(r.score)]
+    idx = np.where(mask)[0]
+    if len(usable) < 3 or len(idx) < 1000 or spec.task_type != "regression":
+        return None
+    # Берём топ-6 сильнейших семейств (<= 24 параметров роутера)
+    sign = 1.0 if direction(spec.metric) == "max" else -1.0
+    usable = sorted(usable, key=lambda r: -sign * r.score)[:6]
+    K = len(usable)
+    ym = np.asarray(y, dtype=float)[idx]
+    M_oof = np.column_stack([np.asarray(r.oof[idx], dtype=float).reshape(-1) for r in usable])
+    M_test = np.column_stack([np.asarray(r.test, dtype=float).reshape(-1) for r in usable])
+    if not (np.isfinite(M_oof).all() and np.isfinite(M_test).all()):
+        return None
+
+    def _ctx(M_mat, df_ref):
+        c_std = np.std(M_mat, axis=1)
+        c_mag = np.log1p(np.abs(np.mean(M_mat, axis=1)))
+        if df_ref is not None and len(df_ref) == len(M_mat):
+            c_na = df_ref.isna().mean(axis=1).to_numpy(dtype=float)
+        else:
+            c_na = np.zeros(len(M_mat), dtype=float)
+        return np.column_stack([c_std, c_mag, c_na])
+
+    C_oof = _ctx(M_oof, X.iloc[idx] if X is not None else None)
+    C_test = _ctx(M_test, Xt)
+
+    meta_folds = []
+    if plan is not None and len(getattr(plan, "folds", [])) >= 2:
+        pos = {int(g): i for i, g in enumerate(idx)}
+        groups = [np.array([pos[int(v)] for v in va if int(v) in pos], dtype=int) for _, va in plan.folds]
+        groups = [g for g in groups if len(g)]
+        if len(groups) >= 2:
+            all_i = np.arange(len(idx))
+            for g in groups:
+                vm = np.zeros(len(idx), bool); vm[g] = True
+                tr_i = all_i[~vm]
+                if len(tr_i):
+                    meta_folds.append((tr_i, g))
+    if not meta_folds:
+        meta_folds = list(KFold(5, shuffle=True, random_state=42).split(idx))
+
+    y_lo, y_hi = float(np.nanmin(y)), float(np.nanmax(y))
+    base_oof = np.full(len(y), np.nan, dtype=float)
+    ctx_oof = np.full(len(y), np.nan, dtype=float)
+    d_c = C_oof.shape[1]
+
+    def _fit_router(M_tr, C_tr, y_tr, w0):
+        mu_c = C_tr.mean(0); sd_c = np.maximum(C_tr.std(0), 1e-6)
+        Cn = np.clip((C_tr - mu_c) / sd_c, -4.0, 4.0)
+        if len(M_tr) > 30_000:
+            sel = np.random.default_rng(0).choice(len(M_tr), 30_000, replace=False)
+            M_tr, Cn, y_tr = M_tr[sel], Cn[sel], y_tr[sel]
+        a0 = np.log(np.clip(w0, 1e-3, 1.0))
+        th0 = np.r_[a0, np.zeros(K * d_c)]
+        use_l1 = spec.metric in ("mae", "medae", "smape", "mape")
+        y_scale = max(float(np.std(y_tr)), 1e-6)
+
+        def _obj(th):
+            a = th[:K]
+            B = th[K:].reshape(K, d_c)
+            lg = a[None, :] + Cn @ B.T
+            lg -= np.max(lg, axis=1, keepdims=True)
+            e = np.exp(np.clip(lg, -25.0, 0.0))
+            W = e / np.sum(e, axis=1, keepdims=True)
+            pred = np.sum(W * M_tr, axis=1)
+            if use_l1:
+                diff = (pred - y_tr) / y_scale
+                loss = float(np.mean(np.sqrt(diff * diff + 1e-4)))
+            else:
+                diff = (pred - y_tr) / y_scale
+                loss = float(np.mean(0.5 * diff * diff))
+            return loss + 0.03 * float(np.sum(B * B))
+
+        res = minimize(_obj, th0, method="L-BFGS-B", options={"maxiter": 60, "maxfun": 250})
+        return res.x, mu_c, sd_c
+
+    def _apply_router(M_ev, C_ev, th, mu_c, sd_c):
+        Cn = np.clip((C_ev - mu_c) / sd_c, -4.0, 4.0)
+        a = th[:K]; B = th[K:].reshape(K, d_c)
+        lg = a[None, :] + Cn @ B.T
+        lg -= np.max(lg, axis=1, keepdims=True)
+        e = np.exp(np.clip(lg, -25.0, 0.0))
+        W = e / np.sum(e, axis=1, keepdims=True)
+        return np.clip(np.sum(W * M_ev, axis=1), y_lo, y_hi), W.mean(axis=0)
+
+    for tr, va in meta_folds:
+        w_s = _simplex_reg_weights(M_oof[tr], ym[tr], spec.metric, time_budget=1.5)
+        base_oof[idx[va]] = np.clip(M_oof[va] @ w_s, y_lo, y_hi)
+        th_f, mu_c, sd_c = _fit_router(M_oof[tr], C_oof[tr], ym[tr], w_s)
+        ctx_oof[idx[va]], _ = _apply_router(M_oof[va], C_oof[va], th_f, mu_c, sd_c)
+
+    s_base = score(spec.metric, spec.task_type, y[mask], base_oof[mask])
+    s_ctx = score(spec.metric, spec.task_type, y[mask], ctx_oof[mask])
+    rel_gain = sign * (s_ctx - s_base) / max(abs(s_base), 1e-9)
+    if not (np.isfinite(s_ctx) and rel_gain >= 0.0015):
+        return None
+    w_full = _simplex_reg_weights(M_oof, ym, spec.metric, time_budget=2.0)
+    th_full, mu_c, sd_c = _fit_router(M_oof, C_oof, ym, w_full)
+    mt, mean_w = _apply_router(M_test, C_test, th_full, mu_c, sd_c)
+    log(f"Context Router (nested OOF): {spec.metric} {s_base:.5f} -> {s_ctx:.5f} ({rel_gain * 100:+.2f}%)")
+    return {"weights": {r.name: round(float(c), 3) for r, c in zip(usable, mean_w) if c >= 0.005},
+            "oof": ctx_oof, "test": mt, "score": s_ctx}
 
 
 def em_test_priors(proba_test, train_priors, iters: int = 200):
@@ -842,10 +1066,18 @@ def choose_shrink_power(spec, y, mask, oof, adv=None, adv_auc=None, shift: Label
         totals = np.zeros(len(SHRINK_POWERS))
         for hold in holds:
             d = optimize_decision(spec.metric, yy[~hold], pp[~hold], sample_weight=None if ww is None else ww[~hold])
-            w = np.asarray(d.get("weights", np.ones(n_classes)), float)
-            for i, p in enumerate(SHRINK_POWERS):
-                totals[i] += label_score(spec.metric, yy[hold], decide(pp[hold], spec.metric, {"weights": w ** p}),
-                                         n_classes, None if ww is None else ww[hold])
+            if "cutpoints" in d:
+                mids = np.arange(n_classes - 1, dtype=float) + 0.5
+                cuts = np.asarray(d["cutpoints"], float)
+                for i, p in enumerate(SHRINK_POWERS):
+                    totals[i] += label_score(spec.metric, yy[hold],
+                                             decide(pp[hold], spec.metric, {"cutpoints": (mids + p * (cuts - mids)).tolist()}),
+                                             n_classes, None if ww is None else ww[hold])
+            else:
+                w = np.asarray(d.get("weights", np.ones(n_classes)), float)
+                for i, p in enumerate(SHRINK_POWERS):
+                    totals[i] += label_score(spec.metric, yy[hold], decide(pp[hold], spec.metric, {"weights": w ** p}),
+                                             n_classes, None if ww is None else ww[hold])
         totals /= len(holds)
         chosen.append(SHRINK_POWERS[int(np.argmax(totals))])
         details["под доли теста" if k else "по OOF"] = {str(p): round(float(t), 5) for p, t in zip(SHRINK_POWERS, totals)}
@@ -915,6 +1147,84 @@ def calibrate(p, y, w=None, max_rows: int = 100_000):
         return e / e.sum(1, keepdims=True)
 
     return apply, float(np.exp(th[0]))
+
+
+def calibrate_temperature_oof(oof: np.ndarray, test: np.ndarray, y: np.ndarray, mask: np.ndarray, plan=None):
+    """Строго вложенный OOF 1-параметрический Temperature Scaling для LogLoss (бинарный и мультикласс).
+    Оптимизирует единственный скаляр T in [0.25, 4.0] на каждом фолде и принимает калибровку только при
+    доказанном улучшении вложенного OOF LogLoss."""
+    from scipy.optimize import minimize_scalar
+    from sklearn.model_selection import KFold, StratifiedKFold
+
+    m = np.asarray(mask, bool) & ~np.isnan(oof).reshape(len(y), -1).any(1)
+    idx = np.where(m)[0]
+    if len(idx) < 100 or oof.ndim != 2 or oof.shape[1] < 2:
+        return None
+    ym = np.asarray(y, dtype=np.int64)[idx]
+    P = np.clip(np.asarray(oof[idx], dtype=np.float64), 1e-12, 1.0)
+    P = P / np.maximum(P.sum(axis=1, keepdims=True), 1e-12)
+    T_in = np.clip(np.asarray(test, dtype=np.float64), 1e-12, 1.0)
+    T_in = T_in / np.maximum(T_in.sum(axis=1, keepdims=True), 1e-12)
+    base_s = score("logloss", "multiclass", ym, P)
+    if not np.isfinite(base_s):
+        return None
+
+    meta_folds = []
+    if plan is not None and len(getattr(plan, "folds", [])) >= 2:
+        pos = {int(g): i for i, g in enumerate(idx)}
+        groups = [np.array([pos[int(v)] for v in va if int(v) in pos], dtype=int) for _, va in plan.folds]
+        groups = [g for g in groups if len(g)]
+        if len(groups) >= 2:
+            all_i = np.arange(len(idx))
+            for g in groups:
+                vm = np.zeros(len(idx), bool)
+                vm[g] = True
+                tr_i = all_i[~vm]
+                if len(tr_i):
+                    meta_folds.append((tr_i, g))
+    if not meta_folds:
+        cnt = np.bincount(ym)
+        min_c = int(cnt[cnt > 0].min()) if (cnt > 0).any() else 0
+        if min_c >= 3:
+            meta_folds = list(StratifiedKFold(min(5, min_c), shuffle=True, random_state=42).split(idx, ym))
+        else:
+            meta_folds = list(KFold(min(5, max(2, len(idx) // 20)), shuffle=True, random_state=42).split(idx))
+
+    L_all = np.log(P)
+
+    def _apply_t(L_mat, temp: float):
+        z = L_mat / float(temp)
+        z = z - np.max(z, axis=1, keepdims=True)
+        e = np.exp(np.clip(z, -40.0, 0.0))
+        return e / np.maximum(e.sum(axis=1, keepdims=True), 1e-12)
+
+    def _fit_t(L_tr, y_tr):
+        if len(L_tr) > 100_000:
+            sel = np.random.default_rng(0).choice(len(L_tr), 100_000, replace=False)
+            L_tr, y_tr = L_tr[sel], y_tr[sel]
+        rows = np.arange(len(y_tr))
+
+        def _nll(log_t: float) -> float:
+            t = float(np.exp(log_t))
+            z = L_tr / t
+            zm = np.max(z, axis=1)
+            lse = zm + np.log(np.sum(np.exp(np.clip(z - zm[:, None], -40.0, 0.0)), axis=1))
+            return float(-np.mean(z[rows, y_tr] - lse))
+
+        res = minimize_scalar(_nll, bounds=(-1.4, 1.4), method="bounded", options={"xatol": 1e-3, "maxiter": 60})
+        return float(np.exp(res.x)) if res.success and np.isfinite(res.x) else 1.0
+
+    cal_oof = np.asarray(oof, dtype=np.float64).copy()
+    for tr, va in meta_folds:
+        t_f = _fit_t(L_all[tr], ym[tr])
+        cal_oof[idx[va]] = _apply_t(L_all[va], t_f)
+    new_s = score("logloss", "multiclass", ym, cal_oof[idx])
+    if not np.isfinite(new_s) or new_s >= base_s - 1e-5:
+        return None
+    t_full = _fit_t(L_all, ym)
+    cal_test = _apply_t(np.log(T_in), t_full)
+    log(f"Temperature Scaling (nested OOF): T={t_full:.3f}, LogLoss {base_s:.5f} -> {new_s:.5f} (Δ={base_s - new_s:+.5f})")
+    return {"oof": cal_oof, "test": cal_test, "score": float(new_s), "temp": float(t_full), "base": float(base_s)}
 
 
 def expected_rule(metric: str, p: np.ndarray, max_rows: int = 100_000):
@@ -1067,11 +1377,19 @@ def finalize_classification(spec, y, mask, oof, test, class_weight_power: float,
         oof, test, sw_all = shift.apply(oof, test)
         sw = sw_all[mask]
     decision = optimize_decision(spec.metric, y[mask], oof[mask], sample_weight=sw)
-    if "weights" in decision and weight_power != 1.0:
+    if "cutpoints" in decision and weight_power != 1.0:
+        mids = np.arange(n_classes - 1, dtype=float) + 0.5
+        cuts = np.asarray(decision["cutpoints"], float)
+        decision["cutpoints"] = (mids + weight_power * (cuts - mids)).tolist()
+        decision["score"] = label_score(spec.metric, y[mask], decide(oof[mask], spec.metric, decision), n_classes, sw)
+        decision["weight_power"] = weight_power
+    elif "weights" in decision and weight_power != 1.0:
         decision["weights"] = (np.asarray(decision["weights"], float) ** weight_power).tolist()
         decision["score"] = label_score(spec.metric, y[mask], decide(oof[mask], spec.metric, decision), n_classes, sw)
         decision["weight_power"] = weight_power
-    info = {"decision": {k: v for k, v in decision.items() if k != "weights"}}
+    info = {"decision": {k: v for k, v in decision.items() if k not in ("weights", "cutpoints")}}
+    if "cutpoints" in decision:
+        info["cutpoints"] = [round(x, 3) for x in decision["cutpoints"]]
     if "weights" in decision:
         info["class_weights"] = [round(x, 3) for x in decision["weights"]]
     if sw is not None:

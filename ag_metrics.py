@@ -73,9 +73,13 @@ def regression_score(metric: str, y, p) -> float:
 
 
 def decide(proba: np.ndarray, metric: str, params: dict | None = None) -> np.ndarray:
-    """Вероятности (n, K) -> индексы классов с учётом подобранных весов или порога."""
+    """Вероятности (n, K) -> индексы классов с учётом подобранных весов, порога или ординальных отсечек."""
     params = params or {}
     proba = np.asarray(proba, dtype=float)
+    cuts = params.get("cutpoints")
+    if cuts is not None and proba.shape[1] >= 3:
+        mu = proba @ np.arange(proba.shape[1], dtype=float)
+        return np.digitize(mu, np.asarray(cuts, dtype=float)).astype(int)
     if proba.shape[1] == 2 and "threshold" in params:
         return (proba[:, 1] >= params["threshold"]).astype(int)
     w = params.get("weights")
@@ -85,6 +89,23 @@ def decide(proba: np.ndarray, metric: str, params: dict | None = None) -> np.nda
 
 
 FAST_LABEL_METRICS = {"f1_macro", "f1_weighted", "f1_micro", "accuracy", "balanced_accuracy"}
+
+
+def _fast_qwk(y: np.ndarray, lab: np.ndarray, n_classes: int, sample_weight=None) -> float:
+    """Быстрый точный Quadratic Weighted Kappa через матрицу ошибок bincount."""
+    yi = np.asarray(y, dtype=np.int64)
+    li = np.asarray(lab, dtype=np.int64)
+    cm = np.bincount(yi * n_classes + li, weights=sample_weight,
+                     minlength=n_classes * n_classes).reshape(n_classes, n_classes).astype(float)
+    tot = cm.sum()
+    if tot <= 0 or n_classes < 2:
+        return 0.0
+    O = cm / tot
+    E = np.outer(O.sum(1), O.sum(0))
+    idx = np.arange(n_classes, dtype=float)
+    W = ((idx[:, None] - idx[None, :]) ** 2) / float((n_classes - 1) ** 2)
+    denom = float((W * E).sum())
+    return float(1.0 - (W * O).sum() / denom) if denom > 1e-12 else 0.0
 
 
 def label_score(metric: str, y, labels, n_classes: int, sample_weight=None) -> float:
@@ -116,7 +137,7 @@ def label_score(metric: str, y, labels, n_classes: int, sample_weight=None) -> f
     if metric == "mcc":
         return float(skm.matthews_corrcoef(y, labels, sample_weight=sw))
     if metric == "qwk":
-        return float(skm.cohen_kappa_score(y, labels, weights="quadratic", sample_weight=sw))
+        return _fast_qwk(y, labels, n_classes, sample_weight=sw)
     return float(skm.accuracy_score(y, labels, sample_weight=sw))
 
 
@@ -166,7 +187,7 @@ def score(metric: str, task_type: str, y, pred, decision: dict | None = None, sa
 
 
 def optimize_decision(metric: str, y, proba: np.ndarray, rounds: int = 2, sample_weight=None) -> dict:
-    """Подбор весов классов (мультикласс) или порога (бинарная) под метрику по меткам."""
+    """Подбор весов классов (мультикласс), порога (бинарная) или упорядоченных отсечек (QWK)."""
     proba = np.asarray(proba, dtype=float)
     n_classes = proba.shape[1]
     if metric in PROBA_METRICS or metric not in TUNABLE:
@@ -180,6 +201,49 @@ def optimize_decision(metric: str, y, proba: np.ndarray, rounds: int = 2, sample
             if s > best + 1e-12:
                 best, best_t = s, float(t)
         return {"threshold": best_t, "score": best, "base": base}
+    if metric == "qwk" and n_classes >= 3:
+        # Байесовское правило для QWK: матожидание mu(x) = sum_k k*p_k + оптимизация K-1 упорядоченных порогов
+        from scipy.optimize import minimize
+
+        mu = proba @ np.arange(n_classes, dtype=float)
+        yi = np.asarray(y, dtype=np.int64)
+        mids = np.arange(n_classes - 1, dtype=float) + 0.5
+        cuts = mids.copy()
+        best = _fast_qwk(yi, np.digitize(mu, cuts), n_classes, sw)
+        for _ in range(3):
+            improved = False
+            for j in range(n_classes - 1):
+                lo = (cuts[j - 1] + 0.05) if j > 0 else -0.25
+                hi = (cuts[j + 1] - 0.05) if j + 1 < n_classes - 1 else (n_classes - 0.75)
+                if hi <= lo:
+                    continue
+                keep = cuts[j]
+                cands = np.linspace(lo, hi, 31)
+                sub_mu = mu[(mu >= lo) & (mu <= hi)]
+                if len(sub_mu) >= 10:
+                    cands = np.unique(np.concatenate([cands, np.quantile(sub_mu, np.linspace(0.05, 0.95, 19))]))
+                for g in cands:
+                    cuts[j] = g
+                    s = _fast_qwk(yi, np.digitize(mu, cuts), n_classes, sw)
+                    if s > best + 1e-9:
+                        best, keep, improved = s, float(g), True
+                cuts[j] = keep
+            if not improved:
+                break
+        if n_classes <= 12:
+            def _qwk_loss(c_vec):
+                cs = np.sort(c_vec)
+                return -_fast_qwk(yi, np.digitize(mu, cs), n_classes, sw)
+            try:
+                res = minimize(_qwk_loss, cuts, method="Nelder-Mead", options={"maxiter": 250, "xatol": 1e-3})
+                cs = np.sort(res.x)
+                s_nm = _fast_qwk(yi, np.digitize(mu, cs), n_classes, sw)
+                if s_nm > best + 1e-9:
+                    best, cuts = s_nm, cs
+            except Exception:
+                pass
+        if best >= base - 1e-9:
+            return {"cutpoints": cuts.tolist(), "score": float(best), "base": float(base)}
     w = np.ones(n_classes)
     best = base
     grid = np.exp(np.linspace(-2.5, 2.5, 21 if n_classes <= 30 else 9))

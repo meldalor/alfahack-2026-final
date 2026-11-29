@@ -77,6 +77,7 @@ class Researcher:
         self.y = prep.y
         self.blocks = {}
         self.cfg = ModelConfig(
+            lgb_params={"feature_fraction": 0.25} if prep.X.shape[1] >= 800 else {},
             target_transform="log1p" if (spec.task_type == "regression" and spec.metric == "rmsle"
                                          and len(prep.y) and float(np.nanmin(prep.y)) >= 0) else "none"
         )
@@ -134,7 +135,22 @@ class Researcher:
         X = pd.concat([p.reset_index(drop=True) for p in parts_a], axis=1)
         Xt = pd.concat([p.reset_index(drop=True) for p in parts_b], axis=1)
         dup = X.columns.duplicated()
-        return X.loc[:, ~dup], Xt.loc[:, ~dup]
+        X, Xt = X.loc[:, ~dup], Xt.loc[:, ~dup]
+        # Защита от JSON-спецсимволов в именах колонок любых новых блоков (text_oof, LLM-признаки)
+        bad_cols = [c for c in X.columns if re.search(r"[^0-9A-Za-zА-Яа-яЁё_]", str(c))]
+        if bad_cols:
+            ren_f, used_f = {}, set(X.columns) - set(bad_cols)
+            for c in bad_cols:
+                safe = re.sub(r"[^0-9A-Za-zА-Яа-яЁё_]+", "_", str(c)).strip("_") or "feat"
+                base_s, idx_s = safe, 1
+                while safe in used_f:
+                    idx_s += 1
+                    safe = f"{base_s}_{idx_s}"
+                used_f.add(safe)
+                ren_f[c] = safe
+            X = X.rename(columns=ren_f)
+            Xt = Xt.rename(columns=ren_f)
+        return X, Xt
 
     def effective_score(self, r):
         """Скор с подобранным решающим правилом (то, что реально уйдёт в ответ); фолды — с тем же правилом.
@@ -155,7 +171,8 @@ class Researcher:
         return float(r.score)
 
     def evaluate(self, X, cfg, label: str, time_limit=None, Xt=None, seed: int = 0):
-        limit = time_limit or max(60.0, min(900.0, self.budget.left() * 0.25))
+        rem = max(8.0, self.budget.left())
+        limit = time_limit or min(rem * 0.55, max(60.0, min(900.0, rem * 0.25)))
         t0 = time.time()
         if self.sub is not None:
             X = X.iloc[self.sub].reset_index(drop=True)
@@ -328,7 +345,8 @@ class Researcher:
             periods = None
             if self.plan.time_col:
                 periods, _ = entity_periods(X, Xt, self.plan.time_col)
-            return op_text_oof(raw, yy, self.spec.task_type, n_classes, self.n_jobs, periods=periods), None
+            txt_lim = min(180.0, max(8.0, 0.25 * self.budget.left()))
+            return op_text_oof(raw, yy, self.spec.task_type, n_classes, self.n_jobs, periods=periods, time_limit=txt_lim), None
         if kind == "freq":
             cols = [c for c in args.get("cols", []) if c in X.columns]
             if self.plan.time_col:
@@ -551,7 +569,9 @@ numpy as np are available. Fix this error and any similar problems; keep all oth
 
     def baseline(self, on_result=None):
         X, Xt = self.frames()
-        s, r = self.evaluate(X, self.cfg, "baseline", time_limit=max(120.0, self.budget.left() * 0.2), Xt=Xt)
+        rem = max(8.0, self.budget.left())
+        base_lim = min(rem * 0.60, max(120.0, rem * 0.20))
+        s, r = self.evaluate(X, self.cfg, "baseline", time_limit=base_lim, Xt=Xt)
         if on_result is not None and r.test is not None:
             try:
                 on_result(r)
@@ -601,6 +621,31 @@ numpy as np are available. Fix this error and any similar problems; keep all oth
             err_line = str(entry["error"]).strip().splitlines()[-1] if entry["error"] else ""
             log(f"#{hid} [{h.get('source')}] {entry['title']}: пропуск ({short(err_line, 200)})")
             return False
+        if block is not None and h.get("kind") == "custom":
+            # Мягкий Fast Pre-Screen (0.05s): чистим константы, all-NaN и точные клоны внутри LLM-блока
+            a_b, b_b = block
+            keep_c = [c for c in a_b.columns if a_b[c].nunique(dropna=True) > 1]
+            if len(keep_c) > 1:
+                sub_n = min(len(a_b), 8000)
+                arr_b = a_b[keep_c].iloc[:sub_n].to_numpy(dtype=np.float32, copy=True)
+                arr_b = np.where(np.isfinite(arr_b), arr_b, 0.0)
+                sd_b = arr_b.std(axis=0)
+                ok_s = sd_b > 1e-8
+                Zb = np.zeros_like(arr_b)
+                if ok_s.any():
+                    Zb[:, ok_s] = (arr_b[:, ok_s] - arr_b[:, ok_s].mean(axis=0)) / sd_b[ok_s]
+                dedup_c, dedup_i = [], []
+                for ci, col in enumerate(keep_c):
+                    if not ok_s[ci]:
+                        continue
+                    if dedup_i and float(np.max(np.abs((Zb[:, dedup_i].T @ Zb[:, ci]) / float(sub_n)))) > 0.998:
+                        continue
+                    dedup_c.append(col); dedup_i.append(ci)
+                keep_c = dedup_c
+            if not keep_c:
+                block = None
+            elif len(keep_c) < a_b.shape[1]:
+                block = (a_b[keep_c], b_b[keep_c])
         if block is not None:
             # одинаковые имена у разных гипотез (например, история по разным ключам) не должны склеиваться
             existing = set(self.frames()[0].columns)
@@ -645,6 +690,22 @@ numpy as np are available. Fix this error and any similar problems; keep all oth
             entry["recheck_delta"] = d2
             log(f"#{hid}: пограничный выигрыш {d:+.5f}, со вторым сидом {d2:+.5f} -> "
                 f"{'подтверждён' if accepted else 'не подтвердился'}")
+        if (not accepted and block is not None and h.get("kind") == "custom" and block[0].shape[1] >= 5
+                and d > -2.0 * tol and r.importance is not None and self.budget.left() > 4 * self.est_eval_time()):
+            # Block Rescue: если в блоке >= 5 фич шумные колонки утопили 2-3 сильных признака, спасаем топ-3 по gain
+            new_cols = [c for c in block[0].columns if c in r.importance.index]
+            top_new = sorted(new_cols, key=lambda c: -float(r.importance.get(c, 0.0)))[:3]
+            top_new = [c for c in top_new if float(r.importance.get(c, 0.0)) > 0.0]
+            if 1 <= len(top_new) < block[0].shape[1]:
+                rb_blk = (block[0][top_new], block[1][top_new])
+                Xr, _ = self.frames(extra=rb_blk)
+                sr, rr = self.evaluate(Xr, cfg, f"h{hid}r")
+                if sr is not None:
+                    dr = gain(sr, self.best_score, self.spec.metric)
+                    wr = sum(gain(a, b, self.spec.metric) > 0 for a, b in zip(rr.fold_scores, self.best.fold_scores))
+                    if dr > tol and wr >= math.ceil(max(1, n_f) / 2):
+                        block, r, s, d, wins, accepted = rb_blk, rr, sr, dr, wr, True
+                        log(f"#{hid} Block Rescue: спасены топ-{len(top_new)} фич ({top_new}), Δ={d:+.5f}")
         entry.update(score=s, raw=r.score, delta=d, folds=r.fold_scores, fold_wins=f"{wins}/{len(r.fold_scores)}",
                      accepted=bool(accepted), seconds=round(time.time() - t0, 1),
                      new_features=list(block[0].columns)[:30] if block is not None else [])
@@ -778,7 +839,112 @@ numpy as np are available. Fix this error and any similar problems; keep all oth
                     f"{self.spec.classes[a]}->{self.spec.classes[b]}={cm[a, b]}" for a, b in flat if cm[a, b] > 0))
         except Exception:
             log_exc("error_analysis")
+        # Диагностика корреляций с остатком (0.05s) + Disagreement Probe (GBDT vs гладкая линейная модель)
+        try:
+            num_cols_e = [c for c in X.columns if c not in set(self.prep.cat_cols)
+                          and pd.api.types.is_numeric_dtype(X[c])][:80]
+            if num_cols_e and len(X) >= 60:
+                sub_e = min(len(X), 25_000)
+                idx_e = np.linspace(0, len(X) - 1, sub_e, dtype=int) if len(X) > sub_e else np.arange(len(X))
+                Xe_num = X[num_cols_e].iloc[idx_e].to_numpy(dtype=np.float32, copy=True)
+                med_e = np.nanmedian(Xe_num, axis=0)
+                med_e = np.where(np.isfinite(med_e), med_e, 0.0)
+                bad_e = ~np.isfinite(Xe_num)
+                if bad_e.any():
+                    Xe_num[bad_e] = np.take(med_e, np.where(bad_e)[1])
+                sd_e = Xe_num.std(axis=0)
+                ok_e = sd_e > 1e-8
+                if ok_e.any():
+                    Zn = (Xe_num[:, ok_e] - Xe_num[:, ok_e].mean(axis=0)) / sd_e[ok_e]
+                    ok_names = [num_cols_e[i] for i in np.flatnonzero(ok_e)]
+                    if self.spec.task_type == "regression":
+                        res_v = (y - r.oof[mask])[idx_e].astype(np.float64)
+                    elif self.spec.task_type == "binary":
+                        res_v = (y.astype(np.float64) - np.asarray(r.oof[mask, 1], dtype=np.float64))[idx_e]
+                    else:
+                        res_v = None
+                    if res_v is not None and float(np.std(res_v)) > 1e-8:
+                        rv = (res_v - res_v.mean()) / res_v.std()
+                        cr = (Zn.T @ rv) / float(len(rv))
+                        top_r = np.argsort(np.abs(cr))[::-1][:5]
+                        out.append("residual-correlated features (signed bias): " + ", ".join(
+                            f"{ok_names[i]}({cr[i]:+.3f})" for i in top_r if abs(cr[i]) >= 0.02))
+                        av = np.abs(res_v)
+                        if float(np.std(av)) > 1e-8:
+                            avn = (av - av.mean()) / av.std()
+                            ca = (Zn.T @ avn) / float(len(avn))
+                            top_a = np.argsort(np.abs(ca))[::-1][:5]
+                            out.append("|residual|-correlated features (error hotspots): " + ", ".join(
+                                f"{ok_names[i]}({ca[i]:+.3f})" for i in top_a if abs(ca[i]) >= 0.03))
+        except Exception:
+            pass
+        # Быстрая разовая проба разногласия GBDT vs Ridge/LogReg (эпистемические слепые зоны деревьев)
+        if not getattr(self, "_disagree_done", False) and self.spec.task_type in ("regression", "binary") and len(X) <= 120_000:
+            self._disagree_done = True
+            self._disagree_note = ""
+            try:
+                from ag_models import fit_linear
+                top_n = self.top_numeric(30)
+                if len(top_n) >= 4:
+                    Xf_d, _ = self.frames()
+                    if self.sub is not None:
+                        Xf_d = Xf_d.iloc[self.sub].reset_index(drop=True)
+                    kind_d = "ridge" if self.spec.task_type == "regression" else "logreg"
+                    rl = fit_linear(Xf_d, self.ey, None, self.eplan, self.spec, self.cfg,
+                                    min(self.n_jobs, 4), 10.0, kind=kind_d, top_cols=top_n, max_cols=30, name="probe_lin")
+                    if rl is not None and not np.isnan(rl.oof[mask]).any():
+                        if self.spec.task_type == "regression":
+                            dis = np.abs(r.oof[mask] - rl.oof[mask])
+                        else:
+                            dis = np.abs(r.oof[mask, 1] - rl.oof[mask, 1])
+                        hi = dis >= np.quantile(dis, 0.92)
+                        if hi.sum() >= 20:
+                            diffs = []
+                            for c in top_n[:15]:
+                                v = pd.to_numeric(X[c], errors="coerce").to_numpy(dtype=float)
+                                s_v = float(np.nanstd(v))
+                                if s_v > 1e-8:
+                                    z_gap = float((np.nanmean(v[hi]) - np.nanmean(v)) / s_v)
+                                    diffs.append((abs(z_gap), z_gap, c))
+                            diffs.sort(reverse=True)
+                            if diffs:
+                                self._disagree_note = ("GBDT vs Linear epistemic disagreement (top-8% gap drivers): "
+                                                       + ", ".join(f"{c}({zg:+.2f}σ)" for _, zg, c in diffs[:5]))
+            except Exception:
+                pass
+        if getattr(self, "_disagree_note", ""):
+            out.append(self._disagree_note)
         return "\n".join(out)
+
+    def _domain_playbook(self) -> str:
+        """Компактный доменный плейбук (4-5 строк) строго под авто-определённый профиль задачи."""
+        spec = self.spec
+        cols = list(self.prep.X.columns)
+        if self.plan.time_col and any(c.startswith(("nc__", "stream__")) for c in cols):
+            return ("DOMAIN PLAYBOOK (temporal_telemetry): prioritize cross-sensor ratios/differences, "
+                    "nowcast-vs-lag1 momentum (nc__* - lag1), anomaly persistence ratios, interaction of "
+                    "stream burst rates with recent entity state, and nonlinear congestion products.")
+        if spec.task_type == "binary" and spec.metric == "average_precision":
+            return ("DOMAIN PLAYBOOK (fraud_imbal_pr_auc): prioritize extreme-tail anomaly ratios, "
+                    "amount/value z-scores vs category median, rare entity/pair frequency ratios, "
+                    "velocity accelerations, and log-ratios separating the top-1% positive tail.")
+        if spec.metric == "qwk":
+            return ("DOMAIN PLAYBOOK (ordinal_qwk): prioritize smooth monotonic combinations, "
+                    "domain ratios, quality indices, and nonlinear threshold interactions between top numeric features.")
+        if spec.metric in ("mape", "smape", "rmsle"):
+            return ("DOMAIN PLAYBOOK (skewed_zero_mape): prioritize scale-invariant ratios, log1p(x) differences, "
+                    "zero-indicator interactions, and per-unit/normalized rates that stabilize relative error.")
+        if self.prep.raw_text:
+            return ("DOMAIN PLAYBOOK (text_tabular): prioritize interactions between text OOF/length/digit/caps ratios "
+                    "and numeric scale/price/count columns, plus missingness/formatting contrast indicators.")
+        if len(cols) >= 150:
+            return ("DOMAIN PLAYBOOK (wide_sparse): prioritize compact aggregations over top-importance subsets "
+                    "(row-wise ratios against row__mean_nz / row__log_abssum, non-zero interactions, rank contrasts).")
+        if len([c for c in self.prep.cat_cols if self.prep.X[c].nunique() >= 30]) >= 2:
+            return ("DOMAIN PLAYBOOK (high_card_rec): prioritize frequency ratios, group deviations of top numerics "
+                    "within high-card entities, and pairwise entity/attribute interactions.")
+        return ("DOMAIN PLAYBOOK (tabular_general): prioritize nonlinear products/ratios of top-importance features, "
+                "group deviations from category medians, and domain-meaningful difference/rate features.")
 
     def llm_round(self, n: int = 4):
         if self.llm is None or not self.llm.enabled:
@@ -812,6 +978,7 @@ Categorical columns: {cat_list}
 Already accepted engineered features (computed separately, NOT in train/test passed to make_features): {accepted_feats}
 Current config: {json.dumps(self.cfg.to_dict(), default=str)[:600]}
 Current best {spec.metric}: {self.best_score}
+{self._domain_playbook()}
 Error analysis of the current best model:
 {self.error_analysis()}
 
@@ -830,7 +997,7 @@ Return: {{"analysis":"<2-4 sentences: what limits the model now>","hypotheses":[
 For custom_features put the code itself in a separate ```python fenced block AFTER the JSON and write "code":"BLOCK_1" (BLOCK_2 for the second such hypothesis, and so on)."""
         t_api = time.time()
         text = self.llm.chat([{"role": "system", "content": sys_prompt}, {"role": "user", "content": user}],
-                             max_tokens=12000, temperature=0.5)
+                             max_tokens=12000, temperature=0.1)
         self.time_breakdown["llm_api"] += time.time() - t_api
         if not text:
             return 0
@@ -925,9 +1092,11 @@ For custom_features put the code itself in a separate ```python fenced block AFT
         llm_round_gained = False
         self._retry_sig = (json.dumps(self.cfg.to_dict(), sort_keys=True, default=str), tuple(sorted(self.blocks)))
         while n_exp < max_experiments:
+            next_is_text = bool(self.queue) and self.queue[0].get("kind") == "text_oof"
             if elapsed() + self.est_eval_time() > deadline:
-                log("исследование: время на эксперименты исчерпано")
-                break
+                if not (next_is_text and self.budget.left() > max(18.0, 0.40 * self.budget.total)):
+                    log("исследование: время на эксперименты исчерпано")
+                    break
             if in_llm_round and not any(q.get("source") == "llm" for q in self.queue):
                 if llm_round_gained:
                     self.no_gain_llm_rounds = 0

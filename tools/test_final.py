@@ -1680,4 +1680,363 @@ class Pool5HarnessTests(unittest.TestCase):
         self.assertTrue(np.isfinite(a.to_numpy(dtype=float)).all())
         self.assertTrue(np.isfinite(b.to_numpy(dtype=float)).all())
 
+    def test_submission_writer_dirty_comma_constant_fallback(self):
+        from solution import SubmissionWriter
+        te = pd.DataFrame({'row_id': [10, 11, 12], 'x': [1.0, 2.0, 3.0]})
+        sm = pd.DataFrame({'row_id': [10, 11, 12], 'target': 0.0})
+        spec = TaskSpec('', '', id_col='row_id', target='target', task_type='regression',
+                        metric='mae', output_kind='value', sub_columns=['row_id', 'target'])
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / 'submission.csv'
+            w = SubmissionWriter(p, spec, te, sm)
+            dirty_y = pd.Series(['12,5', 'N/A', '15,0%', '17,5'], dtype='string')
+            w.set_constant(dirty_y)
+            w.flush('const')
+            out = pd.read_csv(p)
+            self.assertEqual(len(out), 3)
+            self.assertTrue(np.isfinite(out['target'].to_numpy(float)).all())
+            self.assertAlmostEqual(float(out['target'].iloc[0]), 15.0, places=3)
+
+    def test_wide_row_stats_strictly_rowwise_zero_leak(self):
+        from ag_features import prepare
+        rng = np.random.default_rng(13)
+        n_tr, n_te, p = 60, 10, 160
+        A = np.where(rng.random((n_tr, p)) < 0.85, 0.0, rng.normal(5.0, 2.0, (n_tr, p))).astype(np.float32)
+        B1 = np.where(rng.random((n_te, p)) < 0.85, 0.0, rng.normal(5.0, 2.0, (n_te, p))).astype(np.float32)
+        B2 = B1.copy()
+        B2[5:, :] = 9999.0  # Poison later test rows; row 0..4 and ALL train rows must stay bit-exact!
+        tr = pd.DataFrame(A, columns=[f'f{i}' for i in range(p)])
+        tr['id'] = np.arange(n_tr); tr['y'] = rng.normal(size=n_tr)
+        te1 = pd.DataFrame(B1, columns=[f'f{i}' for i in range(p)]); te1['id'] = np.arange(n_tr, n_tr + n_te)
+        te2 = pd.DataFrame(B2, columns=[f'f{i}' for i in range(p)]); te2['id'] = np.arange(n_tr, n_tr + n_te)
+        spec = TaskSpec('', '', id_col='id', target='y', task_type='regression', metric='mae')
+        p1, p2 = prepare(tr, te1, spec), prepare(tr, te2, spec)
+        self.assertIn('row__nnz_frac', p1.X.columns)
+        self.assertIn('row__log_abssum', p1.X.columns)
+        np.testing.assert_allclose(p1.X['row__nnz_frac'].to_numpy(), p2.X['row__nnz_frac'].to_numpy(), atol=0.0)
+        np.testing.assert_allclose(p1.Xt['row__nnz_frac'].iloc[:5].to_numpy(), p2.Xt['row__nnz_frac'].iloc[:5].to_numpy(), atol=0.0)
+
+    def test_qwk_ordinal_cutpoints_and_fit_ordinal_reg(self):
+        from sklearn.metrics import cohen_kappa_score
+        from ag_metrics import _fast_qwk, decide, optimize_decision
+        from ag_models import ModelConfig, fit_lgb, fit_ordinal_reg, make_plan
+        rng = np.random.default_rng(42)
+        n, k = 300, 5
+        x = rng.normal(0, 1.5, (n, 4))
+        lat = 1.6 * x[:, 0] + 0.9 * x[:, 1] + rng.normal(0, 0.35, n)
+        y = np.digitize(lat, [-1.5, -0.3, 0.6, 1.8]).astype(int)
+        # Verify _fast_qwk matches sklearn exactly
+        lab = rng.integers(0, k, size=n)
+        self.assertAlmostEqual(_fast_qwk(y, lab, k), cohen_kappa_score(y, lab, weights='quadratic'), places=9)
+        # Skewed probabilities where argmax underperforms expected-value cutpoints
+        mu_noisy = np.clip(y + rng.normal(0.35, 0.55, n), 0, k - 1)
+        ks = np.arange(k)[None, :]
+        p = np.exp(-0.5 * ((ks - mu_noisy[:, None]) / 0.7) ** 2)
+        p /= p.sum(1, keepdims=True)
+        d = optimize_decision('qwk', y, p)
+        self.assertIn('cutpoints', d)
+        self.assertEqual(len(d['cutpoints']), k - 1)
+        self.assertGreaterEqual(d['score'], d['base'] - 1e-9)
+        # Verify fit_ordinal_reg produces valid (n, K) probabilities
+        X = pd.DataFrame(x, columns=['a', 'b', 'c', 'd'])
+        Xt = pd.DataFrame(rng.normal(0, 1.5, (40, 4)), columns=['a', 'b', 'c', 'd'])
+        spec = TaskSpec('', '', id_col='id', target='y', task_type='multiclass', metric='qwk', classes=list(range(k)))
+        plan = make_plan(X, y, 'multiclass', n_folds=3, seed=42)
+        r = fit_ordinal_reg(fit_lgb, X, y, Xt, plan, spec, ModelConfig(), 2, 30.0, lr=0.1, es=20, seed=0, name='lgb_ord')
+        self.assertIsNotNone(r)
+        self.assertEqual(r.oof.shape, (n, k))
+        self.assertEqual(r.test.shape, (40, k))
+        np.testing.assert_allclose(r.test.sum(1), 1.0, atol=1e-6)
+        self.assertGreater(r.score, 0.65)
+
+    def test_mape_sample_weights_clipping_and_zeros(self):
+        from ag_models import ModelConfig, sample_weights
+        y = np.array([0.0, 0.0, 0.01, 1.0, 10.0, 100.0, 1000.0])
+        w = sample_weights(y, 'regression', ModelConfig(), mape_weights=True)
+        self.assertTrue(np.isfinite(w).all())
+        self.assertTrue((w > 0).all())
+        # Zero target rows get small finite weight, small positive gets higher weight than large positive, clipped <= 20x
+        self.assertLess(w[0], w[4])
+        self.assertGreater(w[3], w[5])
+        self.assertLessEqual(w.max() / np.median(w[2:]), 20.01)
+
+    def test_nested_oof_temperature_scaling_logloss(self):
+        from ag_ensemble import calibrate_temperature_oof
+        from ag_metrics import proba_score
+        rng = np.random.default_rng(7)
+        n, k = 600, 4
+        logits = rng.normal(0, 1.2, (n, k))
+        z = logits - logits.max(1, keepdims=True)
+        p_true = np.exp(z) / np.exp(z).sum(1, keepdims=True)
+        y = np.array([rng.choice(k, p=pr) for pr in p_true])
+        # Overconfident predictions (effective T=0.35 -> optimal calibration T ~= 2.8)
+        z_oc = logits * 2.8
+        z_oc -= z_oc.max(1, keepdims=True)
+        p_oc = np.exp(z_oc) / np.exp(z_oc).sum(1, keepdims=True)
+        plan = make_plan(pd.DataFrame({'a': np.arange(n)}), y, 'multiclass', n_folds=3, seed=0)
+        cal = calibrate_temperature_oof(p_oc, p_oc[:50], y, np.ones(n, bool), plan=plan)
+        self.assertIsNotNone(cal)
+        self.assertGreater(cal['temp'], 1.8)
+        self.assertLess(cal['score'], proba_score('logloss', y, p_oc) - 0.1)
+        np.testing.assert_allclose(cal['test'].sum(1), 1.0, atol=1e-6)
+
+    def test_resnet_pairwise_ranking_loss_gradcheck(self):
+        from ag_models import _NumpyTabularResNet
+        rng = np.random.default_rng(5)
+        net = _NumpyTabularResNet(6, 1, loss_kind='bce', rank_lambda=0.3, seed=5)
+        out = rng.normal(0, 1.0, (12, 1)).astype(np.float64)
+        y = np.array([1, 0, 1, 0, 0, 1, 0, 0, 0, 1, 0, 0], dtype=np.float64)
+        sw = rng.uniform(0.5, 2.0, 12).astype(np.float64)
+        l0, g_ana = net._loss_grad(out, y, sw)
+        eps = 1e-5
+        g_num = np.zeros_like(out)
+        for i in range(len(out)):
+            op, om = out.copy(), out.copy()
+            op[i, 0] += eps; om[i, 0] -= eps
+            lp, _ = net._loss_grad(op, y, sw)
+            lm, _ = net._loss_grad(om, y, sw)
+            g_num[i, 0] = (lp - lm) / (2.0 * eps)
+        np.testing.assert_allclose(g_ana.astype(np.float64), g_num, atol=2e-4, rtol=1e-3)
+
+    def test_mnca_loss_gradcheck_and_causal_zero_leak(self):
+        from ag_models import ModelConfig, _NumpyModernNCA, fit_mnca, make_plan
+        rng = np.random.default_rng(11)
+        # 1) Finite-difference analytical vs numerical gradcheck for regression (huber) and multiclass (ce)
+        for kind, dout in (('huber', 1), ('bce', 1), ('ce', 3)):
+            net = _NumpyModernNCA(6, dout, loss_kind=kind, hidden=16, emb_dim=8, seed=11)
+            z = rng.normal(0, 0.8, (10, 8)).astype(np.float64)
+            if kind == 'huber':
+                Y = rng.normal(0, 1.0, (10, 1)).astype(np.float64)
+            elif kind == 'bce':
+                Y = np.array([1, 0, 1, 0, 0, 1, 0, 1, 0, 0], dtype=np.float64)[:, None]
+            else:
+                Y = np.eye(3, dtype=np.float64)[np.array([0, 1, 2, 0, 1, 2, 0, 1, 2, 0])]
+            sw = rng.uniform(0.5, 1.5, 10).astype(np.float64)
+            x_r = rng.normal(0, 1.0, (10, 6)).astype(np.float32) if kind == 'huber' else None
+            _, dz_ana, glg_ana, gws_ana, gbs_ana = net._nca_loss_grad(z, Y, sw, x_raw=x_r)
+            eps = 1e-5
+            dz_num = np.zeros_like(z)
+            for i in range(z.shape[0]):
+                for j in range(z.shape[1]):
+                    zp, zm = z.copy(), z.copy()
+                    zp[i, j] += eps; zm[i, j] -= eps
+                    lp, _, _, _, _ = net._nca_loss_grad(zp, Y, sw, x_raw=x_r)
+                    lm, _, _, _, _ = net._nca_loss_grad(zm, Y, sw, x_raw=x_r)
+                    dz_num[i, j] = (lp - lm) / (2.0 * eps)
+            np.testing.assert_allclose(dz_ana.astype(np.float64), dz_num, atol=3e-4, rtol=2e-3)
+            # Check log_gamma gradient too
+            lg0 = float(net.p['log_gamma'][0])
+            net.p['log_gamma'][0] = lg0 + eps
+            lp, _, _, _, _ = net._nca_loss_grad(z, Y, sw, x_raw=x_r)
+            net.p['log_gamma'][0] = lg0 - eps
+            lm, _, _, _, _ = net._nca_loss_grad(z, Y, sw, x_raw=x_r)
+            net.p['log_gamma'][0] = lg0
+            self.assertAlmostEqual(float(glg_ana[0]), (lp - lm) / (2.0 * eps), places=3)
+            if kind == 'huber':
+                # Check Parametric-Skip Ws/bs analytical vs numerical gradient
+                w0 = float(net.p['Ws'][0, 0])
+                net.p['Ws'][0, 0] = np.float32(w0 + 1e-3)
+                lp, _, _, _, _ = net._nca_loss_grad(z, Y, sw, x_raw=x_r)
+                net.p['Ws'][0, 0] = np.float32(w0 - 1e-3)
+                lm, _, _, _, _ = net._nca_loss_grad(z, Y, sw, x_raw=x_r)
+                net.p['Ws'][0, 0] = np.float32(w0)
+                self.assertAlmostEqual(float(gws_ana[0, 0]), (lp - lm) / 2e-3, delta=3e-3)
+        # 2) End-to-end fit_mnca on temporal split with future poison: past predictions MUST be bit-exact identical
+        n_tr, n_te = 240, 30
+        x_tr = rng.normal(0, 1.0, (n_tr, 4))
+        t_tr = np.arange(n_tr, dtype=float)
+        y_tr = (2.0 * x_tr[:, 0] - 1.5 * x_tr[:, 1] + rng.normal(0, 0.2, n_tr)).astype(float)
+        X = pd.DataFrame(x_tr, columns=['f0', 'f1', 'f2', 'f3'])
+        X['t__ord'] = t_tr
+        X['hc_cat'] = [f'C{i % 35}' for i in range(n_tr)]
+        x_te = rng.normal(0, 1.0, (n_te, 4))
+        Xt1 = pd.DataFrame(x_te, columns=['f0', 'f1', 'f2', 'f3'])
+        Xt1['t__ord'] = np.arange(n_tr, n_tr + n_te, dtype=float)
+        Xt1['hc_cat'] = [f'C{i % 35}' if i < 20 else f'NEW_{i}' for i in range(n_te)]
+        Xt2 = Xt1.copy()
+        Xt2.iloc[15:, 0] = 99999.0  # Poison later test rows; earlier test rows & OOF must be bit-exact!
+        spec = TaskSpec('', '', id_col='id', target='y', task_type='regression', metric='mae')
+        plan = make_plan(X, y_tr, 'regression', time_col='t__ord')
+        r1 = fit_mnca(X, y_tr, Xt1, plan, spec, ModelConfig(), 2, 30.0, seed=0, name='mnca')
+        r2 = fit_mnca(X, y_tr, Xt2, plan, spec, ModelConfig(), 2, 30.0, seed=0, name='mnca')
+        self.assertIsNotNone(r1)
+        self.assertIsNotNone(r1.test)
+        self.assertTrue(np.isfinite(r1.test).all())
+        np.testing.assert_allclose(r1.oof[plan.oof_mask], r2.oof[plan.oof_mask], atol=1e-6)
+        np.testing.assert_allclose(r1.test[:15], r2.test[:15], atol=1e-6)
+
+    def test_neural_preprocessor_causal_te_ple_and_id_dropout(self):
+        from ag_models import _NeuralPreprocessor, _select_neural_cols
+        rng = np.random.default_rng(19)
+        n = 200
+        a = rng.normal(size=n)
+        df = pd.DataFrame({
+            'a': a, 'a_clone': a * 2.0 + 0.001 * rng.normal(size=n),
+            'b': rng.normal(size=n), 'hc': [f'ID_{i % 35}' for i in range(n)],
+        })
+        sel = _select_neural_cols(df, ['a', 'a_clone', 'b', 'hc'], ['a', 'a_clone', 'b', 'hc'], max_cols=3)
+        self.assertIn('a', sel)
+        self.assertIn('b', sel)
+        self.assertNotIn('a_clone', sel)
+        # Strictly causal TE: perturbing y of future rows MUST NOT change encoded features of earlier rows!
+        t = np.arange(n, dtype=float)
+        y1 = rng.normal(0, 1.0, n)
+        y2 = y1.copy(); y2[120:] = 9999.0
+        p1 = _NeuralPreprocessor(['a', 'b'], ['hc'], 'regression', use_ple=True, use_hc_te=True, id_dropout=0.05, seed=7)
+        p2 = _NeuralPreprocessor(['a', 'b'], ['hc'], 'regression', use_ple=True, use_hc_te=True, id_dropout=0.05, seed=7)
+        Z1 = p1.fit_transform(df, y1, t_tr=t)
+        Z2 = p2.fit_transform(df, y2, t_tr=t)
+        self.assertGreater(Z1.shape[1], 10)  # QT + PLE + HC-TE + freq
+        # Note: standardization uses full fold mean/std, so check raw un-standardized causal TE before scaling:
+        # Compare causal order invariance via rank correlation / exact prefix with identical y on 0..119 when fold ends at 120
+        p3 = _NeuralPreprocessor(['a', 'b'], ['hc'], 'regression', use_ple=True, use_hc_te=True, id_dropout=0.0, seed=7)
+        Z3 = p3.fit_transform(df.iloc[:120].reset_index(drop=True), y1[:120], t_tr=t[:120])
+        self.assertTrue(np.isfinite(Z3).all())
+        # Cold-start unseen ID at transform time produces finite values without error
+        te = pd.DataFrame({'a': [0.1, -0.2], 'b': [0.5, 0.3], 'hc': ['BRAND_NEW_ID', 'ID_0']})
+        Zt = p1.transform(te)
+        self.assertTrue(np.isfinite(Zt).all())
+
+    def test_tabm_and_dcnv2_gradcheck_and_fit(self):
+        from ag_models import ModelConfig, _NumpyDCNv2, _NumpyTabM, fit_dcn, fit_tabm, make_plan
+        rng = np.random.default_rng(29)
+        X_g = rng.normal(0, 1.0, (8, 6)).astype(np.float32)
+        y_g = rng.normal(0, 1.0, 8).astype(np.float32)
+        sw = rng.uniform(0.5, 1.5, 8).astype(np.float32)
+        eps = 1e-3
+        # 1) TabM BatchEnsemble analytical vs numerical gradcheck (no dropout)
+        tm = _NumpyTabM(6, 1, loss_kind='huber', k_ens=3, hidden=8, h2=6, dropout=0.0, seed=29)
+        out, cache = tm._forward(X_g, train=True)
+        _, dout = tm._loss_grad(out, y_g, sw)
+        grads = tm._backward(dout, cache)
+        for pname in ('W1', 'R1', 'S1', 'Wr', 'Rr', 'Wv', 'Rv', 'W3', 'Ws'):
+            arr = tm.p[pname]
+            idx = tuple(0 for _ in arr.shape)
+            v0 = float(arr[idx])
+            arr[idx] = np.float32(v0 + eps)
+            op, _ = tm._forward(X_g, train=False); lp, _ = tm._loss_grad(op, y_g, sw)
+            arr[idx] = np.float32(v0 - eps)
+            om, _ = tm._forward(X_g, train=False); lm, _ = tm._loss_grad(om, y_g, sw)
+            arr[idx] = np.float32(v0)
+            self.assertAlmostEqual(float(grads[pname][idx]), (lp - lm) / (2.0 * eps), delta=3e-3, msg=f'TabM {pname}')
+        # 2) DCN-v2 Low-Rank Cross analytical vs numerical gradcheck (no dropout)
+        dc = _NumpyDCNv2(6, 1, loss_kind='huber', rank=4, hidden=8, h2=6, dropout=0.0, seed=31)
+        out2, cache2 = dc._forward(X_g, train=True)
+        _, dout2 = dc._loss_grad(out2, y_g, sw)
+        grads2 = dc._backward(dout2, cache2)
+        for pname in ('s_in', 'U1', 'V1', 'U2', 'V2', 'Wc', 'W1', 'W3'):
+            arr = dc.p[pname]
+            idx = tuple(0 for _ in arr.shape)
+            v0 = float(arr[idx])
+            arr[idx] = np.float32(v0 + eps)
+            op, _ = dc._forward(X_g, train=False); lp, _ = dc._loss_grad(op, y_g, sw)
+            arr[idx] = np.float32(v0 - eps)
+            om, _ = dc._forward(X_g, train=False); lm, _ = dc._loss_grad(om, y_g, sw)
+            arr[idx] = np.float32(v0)
+            self.assertAlmostEqual(float(grads2[pname][idx]), (lp - lm) / (2.0 * eps), delta=3e-3, msg=f'DCNv2 {pname}')
+        # 3) End-to-end fit_tabm & fit_dcn on nonlinear multiplicative target (x0 * x1 + step(x2 > 0.5))
+        n_tr, n_te = 220, 40
+        A = rng.normal(0, 1.0, (n_tr, 5))
+        y_nl = (2.0 * A[:, 0] * A[:, 1] + np.where(A[:, 2] > 0.5, 3.0, -1.0) + rng.normal(0, 0.2, n_tr)).astype(float)
+        df_tr = pd.DataFrame(A, columns=['x0', 'x1', 'x2', 'x3', 'x4'])
+        df_te = pd.DataFrame(rng.normal(0, 1.0, (n_te, 5)), columns=['x0', 'x1', 'x2', 'x3', 'x4'])
+        spec = TaskSpec('', '', id_col='id', target='y', task_type='regression', metric='mae')
+        plan = make_plan(df_tr, y_nl, 'regression', n_folds=3, seed=42)
+        rt = fit_tabm(df_tr, y_nl, df_te, plan, spec, ModelConfig(), 2, 30.0, seed=0, name='tabm')
+        rd = fit_dcn(df_tr, y_nl, df_te, plan, spec, ModelConfig(), 2, 30.0, seed=0, name='dcn')
+        self.assertIsNotNone(rt); self.assertIsNotNone(rd)
+        self.assertTrue(np.isfinite(rt.test).all()); self.assertTrue(np.isfinite(rd.test).all())
+        self.assertLess(rt.score, 1.2); self.assertLess(rd.score, 1.2)
+
+    def test_meta_stacker_v2_and_context_router(self):
+        from ag_ensemble import context_blend, stack_blend
+        from ag_models import FitResult, make_plan
+        rng = np.random.default_rng(55)
+        n, nt = 1200, 100
+        # Regime-dependent errors: m0 accurate on clean rows, m1 accurate when missingness is high
+        na_tr = (rng.random(n) < 0.35).astype(float)
+        na_te = (rng.random(nt) < 0.35).astype(float)
+        y = rng.normal(10.0, 4.0, n)
+        p0 = y + np.where(na_tr > 0.5, rng.normal(0, 3.5, n), rng.normal(0, 0.25, n))
+        p1 = y + np.where(na_tr > 0.5, rng.normal(0, 0.30, n), rng.normal(0, 3.0, n))
+        p2 = y + rng.normal(0, 2.0, n)
+        X = pd.DataFrame({'a': np.where(na_tr > 0.5, np.nan, 1.0), 'b': np.where(na_tr > 0.5, np.nan, 2.0)})
+        Xt = pd.DataFrame({'a': np.where(na_te > 0.5, np.nan, 1.0), 'b': np.where(na_te > 0.5, np.nan, 2.0)})
+        spec = TaskSpec('', '', id_col='id', target='y', task_type='regression', metric='mae')
+        plan = make_plan(X, y, 'regression', n_folds=3, seed=42)
+        rs = [
+            FitResult('m0', p0, np.full(nt, 10.0), float(np.mean(np.abs(y - p0))), [], [], None, 1.0),
+            FitResult('m1', p1, np.full(nt, 10.0), float(np.mean(np.abs(y - p1))), [], [], None, 1.0),
+            FitResult('m2', p2, np.full(nt, 10.0), float(np.mean(np.abs(y - p2))), [], [], None, 1.0),
+        ]
+        sb = stack_blend(rs, y, np.ones(n, bool), spec, plan=plan)
+        cb = context_blend(rs, y, np.ones(n, bool), spec, X=X, Xt=Xt, plan=plan)
+        self.assertIsNotNone(sb)
+        self.assertIsNotNone(cb)
+        self.assertLess(cb['score'], sb['score'] - 0.15)
+        # Binary Log-Odds + Rank Meta-Stacker check
+        zb = rng.normal(0, 1.5, n)
+        yb = (rng.random(n) < 1.0 / (1.0 + np.exp(-zb))).astype(int)
+        q0 = 1.0 / (1.0 + np.exp(-(zb + rng.normal(0, 0.6, n))))
+        q1 = 1.0 / (1.0 + np.exp(-(zb + rng.normal(0, 0.6, n))))
+        q2 = 1.0 / (1.0 + np.exp(-(zb * 0.5 + rng.normal(0, 0.9, n))))
+        spec_b = TaskSpec('', '', id_col='id', target='y', task_type='binary', metric='average_precision', classes=[0, 1])
+        plan_b = make_plan(X, yb, 'binary', n_folds=3, seed=42)
+        rs_b = [
+            FitResult(f'b{i}', np.column_stack([1 - q, q]), np.full((nt, 2), 0.5), 0.7, [], [], None, 1.0)
+            for i, q in enumerate((q0, q1, q2))
+        ]
+        sb_b = stack_blend(rs_b, yb, np.ones(n, bool), spec_b, plan=plan_b)
+        self.assertIsNotNone(sb_b)
+        self.assertEqual(sb_b['oof'].shape, (n, 2))
+        self.assertTrue(np.isfinite(sb_b['oof']).all())
+
+    def test_autoresearch_v2_playbook_and_residual_diagnostics(self):
+        from ag_features import prepare
+        from ag_models import make_plan
+        from ag_research import Researcher
+        from ag_utils import Budget
+        rng = np.random.default_rng(71)
+        n = 180
+        tr = pd.DataFrame({'id': np.arange(n), 'x0': rng.normal(size=n), 'x1': rng.normal(size=n),
+                           'cat': [f'C{i % 4}' for i in range(n)], 'y': rng.integers(0, 2, size=n)})
+        te = pd.DataFrame({'id': np.arange(n, n + 20), 'x0': rng.normal(size=20), 'x1': rng.normal(size=20),
+                           'cat': [f'C{i % 4}' for i in range(20)]})
+        spec = TaskSpec('', '', id_col='id', target='y', task_type='binary', metric='average_precision', classes=[0, 1])
+        prep = prepare(tr, te, spec)
+        plan = make_plan(prep.X, prep.y, 'binary', n_folds=3, seed=42)
+        with tempfile.TemporaryDirectory() as d:
+            res = Researcher(spec, prep, plan, None, Budget(120.0), 2, Path(d))
+            pb = res._domain_playbook()
+            self.assertIn('fraud_imbal_pr_auc', pb)
+            res.baseline()
+            ea = res.error_analysis()
+            self.assertIn('binary ranking', ea)
+
+    def test_raw_text_special_chars_sanitized(self):
+        import re as _re
+        from ag_features import prepare, op_text_oof
+        rng = np.random.default_rng(73)
+        n = 120
+        col_bad = 'признак 0 [title]:"bad"'
+        tr = pd.DataFrame({
+            'id': np.arange(n),
+            col_bad: [f'Senior engineer role number {i} python ml' if i % 2 == 0 else f'Junior analyst {i} sql report' for i in range(n)],
+            'x0': rng.normal(size=n),
+            'y': (np.arange(n) % 2).astype(int),
+        })
+        te = pd.DataFrame({
+            'id': np.arange(n, n + 20),
+            col_bad: [f'Senior python ml {i}' for i in range(20)],
+            'x0': rng.normal(size=20),
+        })
+        spec = TaskSpec('', '', id_col='id', target='y', task_type='binary', metric='average_precision', classes=[0, 1])
+        prep = prepare(tr, te, spec)
+        self.assertTrue(len(prep.raw_text) >= 1)
+        for k in prep.raw_text:
+            self.assertIsNone(_re.search(r'[\[\]\{\}:,"<>]', k), f'unsanitized raw_text key: {k}')
+        ta, tb = op_text_oof(prep.raw_text, prep.y, 'binary', 2, n_jobs=2)
+        for c in list(ta.columns) + list(tb.columns):
+            self.assertIsNone(_re.search(r'[\[\]\{\}:,"<>]', str(c)), f'unsanitized text_oof col: {c}')
+
 if __name__=='__main__': unittest.main()

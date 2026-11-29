@@ -22,14 +22,15 @@ import threading  # noqa: E402
 import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
 
-from ag_ensemble import (LabelShift, apply_zero_mape_hurdle, blend, choose_shrink_power, decide_on_test,  # noqa: E402
-                         finalize_classification, rank_blend, stack_blend)
-from ag_features import (causal_stream_features, cross_impute_outages, detect_time_split, entity_periods,  # noqa: E402
-                         op_entity_history, prepare)
+from ag_ensemble import (LabelShift, apply_zero_mape_hurdle, blend, calibrate_temperature_oof,  # noqa: E402
+                         choose_shrink_power, context_blend, decide_on_test, finalize_classification, rank_blend,
+                         stack_blend)
+from ag_features import (_parse_dirty_numeric, causal_stream_features, cross_impute_outages, detect_time_split,  # noqa: E402
+                         entity_periods, op_entity_history, prepare)
 from ag_llm import LLM  # noqa: E402
 from ag_metrics import PROBA_METRICS, RANK_METRICS, TUNABLE, better, decide, direction, oof_score, score  # noqa: E402
-from ag_models import (FitResult, ModelConfig, adversarial_scores, fit_cat, fit_et, fit_hgb, fit_lgb, fit_linear,  # noqa: E402
-                       fit_mlp, fit_xgb, make_plan, safe_fit)
+from ag_models import (FitResult, ModelConfig, adversarial_scores, fit_cat, fit_dcn, fit_et, fit_hgb, fit_lgb,  # noqa: E402
+                       fit_linear, fit_mlp, fit_mnca, fit_ordinal_reg, fit_tabm, fit_xgb, make_plan, safe_fit)
 from ag_research import Researcher  # noqa: E402
 from ag_task import build_spec, find_files, llm_refine_spec, read_table  # noqa: E402
 from ag_utils import Budget, atomic_write_text, elapsed, log, log_exc, pick_threads, save_json, setup_log, short  # noqa: E402
@@ -146,7 +147,10 @@ class SubmissionWriter:
     def set_constant(self, train_y_raw: pd.Series, spec=None):
         spec = spec or self.spec
         if spec.task_type == "regression":
-            v = float(pd.to_numeric(train_y_raw, errors="coerce").median())
+            parsed, _ = _parse_dirty_numeric(train_y_raw)
+            v = float(parsed.median()) if parsed.notna().any() else 0.0
+            if not np.isfinite(v):
+                v = 0.0
             self.set_values(np.full(self.n, v), spec=spec)
             return
         counts = train_y_raw.value_counts()
@@ -478,7 +482,9 @@ def model_family(name: str) -> str:
     m = re.fullmatch(r"(lgb_xoffset\d+)_s\d+", name)
     if m:
         return m.group(1)
-    for f in ("xgb", "xgb_ph", "cat", "cat_rmse", "cat_top", "cat_d8", "et", "hgb", "mlp_dual", "mlp"):
+    for f in ("xgb", "xgb_ph", "cat", "cat_rmse", "cat_top", "cat_d8", "cat_mae", "cat_ord",
+              "lgb_ord", "mlp_ord", "tabm_ord", "et", "hgb", "mlp_dual", "mlp", "mnca", "tabm", "dcn",
+              "res_neural_cat", "res_gbdt_mnca"):
         if name == f or re.fullmatch(f + r"_s\d+", name):
             return f
     return name
@@ -533,7 +539,7 @@ def test_like_weights(spec, shift, n_train, n_test, time_col=None):
 def final_stage(spec, prep, plan, X, Xt, y, cfg, researcher, writer, budget, work, train, shift=None):
     results: list[FitResult] = []
     mask = plan.oof_mask
-    reserve = min(240.0, max(10.0, 0.08 * budget.left()))
+    reserve = min(240.0, max(4.0, 0.08 * budget.left()))
     eval_t = float(np.median(researcher.eval_times)) if researcher.eval_times else 60.0
     state = {"best_val": None, "power": None, "label_shift": None}
     cache = {}
@@ -640,6 +646,12 @@ def final_stage(spec, prep, plan, X, Xt, y, cfg, researcher, writer, budget, wor
                 add("стекинг", sb["oof"], sb["test"], sb["weights"])
         except Exception:
             log_exc("stack_blend")
+        try:
+            cb = context_blend(pooled, y, mask, spec, X=X, Xt=Xt, plan=plan)
+            if cb is not None:
+                add("контекст-роутер", cb["oof"], cb["test"], cb["weights"])
+        except Exception:
+            log_exc("context_blend")
         # средние k лучших семейств: слабое семейство (например, недоученный CatBoost) не тянет вниз всё среднее
         sign = 1.0 if direction(spec.metric) == "max" else -1.0
         order = sorted([sc for sc in scored if sc[4] in {r.name for r in pooled}], key=lambda sc: -sign * sc[0])
@@ -655,6 +667,14 @@ def final_stage(spec, prep, plan, X, Xt, y, cfg, researcher, writer, budget, wor
         if best is None:
             return
         val, decision, test_adj, info, name, weights, oof, test = best
+        if spec.task_type != "regression" and spec.metric == "logloss":
+            try:
+                cal = calibrate_temperature_oof(oof, test_adj, y, mask, plan=plan)
+                if cal is not None and better(cal["score"], val, spec.metric):
+                    val, oof, test_adj = cal["score"], cal["oof"], cal["test"]
+                    info = {**info, "temp_scale": round(cal["temp"], 4)}
+            except Exception:
+                log_exc("calibrate_temperature_oof")
         # новые сиды делают средние семейств надёжнее, но их OOF не обязан быть лучше ранней смеси, которая
         # выбрана по тем же OOF: ответ обновляется, если он не хуже лучшего за прогон больше чем на 0.3%
         top = state["best_val"]
@@ -664,6 +684,15 @@ def final_stage(spec, prep, plan, X, Xt, y, cfg, researcher, writer, budget, wor
             log(f"{note}: лучший кандидат {name} ({spec.metric}={val:.5f}) заметно хуже лучшего ответа "
                 f"({top:.5f}) — файл не меняется")
             return
+        # Защита от перезаписи сошедшегося baseline недоученной по времени финальной моделью
+        if (top is None and shift.get("base_written") and researcher.sub is None
+                and researcher.best is not None and np.isfinite(researcher.best.score)
+                and (spec.task_type == "regression" or spec.metric in PROBA_METRICS)
+                and not (state.get("label_shift") is not None and state["label_shift"].active)):
+            bs = float(researcher.best.score)
+            if not better(val, bs, spec.metric) and abs(val - bs) > 0.02 * max(abs(bs), 1e-9):
+                log(f"{note}: {name} ({spec.metric}={val:.5f}) хуже базовой модели ({bs:.5f}) — оставляем baseline")
+                return
         if spec.task_type == "regression":
             writer.write(test_adj, train_y=y, note=f"{note}: {name}; OOF {spec.metric}={val:.5f}; веса {weights}")
         else:
@@ -697,12 +726,20 @@ def final_stage(spec, prep, plan, X, Xt, y, cfg, researcher, writer, budget, wor
                                                     "seconds": round(r.seconds, 1)} for r in results if r]})
 
     def left():
-        return budget.left() - reserve
+        return max(0.0, budget.left() - reserve)
+
+    def _lim(frac: float, floor: float = 15.0, cap: float | None = None) -> float:
+        rem = max(5.0, left())
+        eff_floor = min(floor, rem * frac)
+        val = min(rem * 0.65, max(eff_floor, rem * frac))
+        if cap is not None:
+            val = min(val, cap)
+        return max(5.0, val)
 
     big = len(X) > 300_000
     lr_main = 0.05 if big else 0.03
     # 4.1 основная LightGBM с найденной конфигурацией
-    lim = max(60.0, min(left() * 0.5, eval_t * 15 + 300))
+    lim = _lim(0.50, floor=60.0, cap=eval_t * 15 + 300)
     # итераций до ранней остановки примерно обратно шагу: если по времени экспериментов видно, что модель с
     # мелким шагом не успеет все фолды, шаг крупнее (недоученный фолд хуже модели с крупным шагом)
     one_fit = eval_t / max(1, researcher.n_seeds) * (1.3 if spec.task_type == "multiclass" else 1.2)
@@ -712,34 +749,23 @@ def final_stage(spec, prep, plan, X, Xt, y, cfg, researcher, writer, budget, wor
             break
     if lr_main != (0.05 if big else 0.03):
         log(f"lgb_main: шаг {lr_main} — с меньшим не успеет за {lim:.0f}s")
-    r = safe_fit(fit_lgb, X, y, Xt, plan, spec, cfg, N_JOBS, lim, lr=lr_main, es=200, seed=0, name="lgb_main")
-    if r is not None:
-        log(f"lgb_main: {spec.metric}={r.score:.5f} итерации={r.iters} за {r.seconds:.0f}s")
-        results.append(r)
-        publish("lgb_main")
+    if left() >= 4.0:
+        r = safe_fit(fit_lgb, X, y, Xt, plan, spec, cfg, N_JOBS, lim, lr=lr_main, es=200, seed=0, name="lgb_main")
+        if r is not None:
+            log(f"lgb_main: {spec.metric}={r.score:.5f} итерации={r.iters} за {r.seconds:.0f}s")
+            results.append(r)
+            publish("lgb_main")
     # 4.1б та же конфигурация с шагом из исследования: дёшево и иногда лучше на сдвинутых данных
     if left() > eval_t * 3 + 60:
-        r = safe_fit(fit_lgb, X, y, Xt, plan, spec, cfg, N_JOBS, max(60.0, left() * 0.2), lr=researcher.eval_lr,
+        r = safe_fit(fit_lgb, X, y, Xt, plan, spec, cfg, N_JOBS, _lim(0.20, floor=60.0), lr=researcher.eval_lr,
                      es=50, seed=7, name="lgb_fast")
         if r is not None and r.test is not None:
             log(f"lgb_fast: {spec.metric}={r.score:.5f} за {r.seconds:.0f}s")
             results.append(r)
             publish("lgb_fast")
-    # 4.1в смесь функций потерь для MAE-задач: Huber-LightGBM и L1-LightGBM (всегда обе потери для разнообразия)
     is_mae_task = spec.task_type == "regression" and spec.metric in ("mae", "medae", "smape")
-    if is_mae_task and left() > min(90.0, eval_t * 2 + 30):
-        if cfg.objective_variant != "huber":
-            cfg_alt = ModelConfig(**{**cfg.to_dict(), "objective_variant": "huber"})
-            alt_name = "lgb_huber"
-        else:
-            cfg_alt = ModelConfig(**{**cfg.to_dict(), "objective_variant": None})
-            alt_name = "lgb_l1"
-        r = safe_fit(fit_lgb, X, y, Xt, plan, spec, cfg_alt, N_JOBS, max(60.0, left() * 0.40), lr=lr_main,
-                     es=200, seed=13, name=alt_name)
-        if r is not None and r.test is not None:
-            log(f"{alt_name}: {spec.metric}={r.score:.5f} итерации={r.iters} за {r.seconds:.0f}s")
-            results.append(r)
-            publish(alt_name)
+    is_mape_task = spec.task_type == "regression" and spec.metric == "mape"
+    is_qwk_task = spec.task_type == "multiclass" and spec.metric == "qwk" and 3 <= len(spec.classes) <= 20
 
     top_cols = None
     imp_src = next((r.importance for r in results if r is not None and r.importance is not None), None)
@@ -748,8 +774,8 @@ def final_stage(spec, prep, plan, X, Xt, y, cfg, researcher, writer, budget, wor
     if imp_src is not None:
         top_cols = list(imp_src.sort_values(ascending=False).index)
 
-    # 4.2 Разнообразие семейств — СНАЧАЛА все 7 быстрых/сильных базовых семейств (Ridge/LogReg, CatBoost, XGB-PH, HGB, ET, MLP),
-    # и только ЗАТЕМ вторичные модели (lgb_et, xgb, cat_top, huber, lasso), чтобы при сжатом бюджете ансамбль всегда был полным!
+    # 4.2 Разнообразие семейств — СНАЧАЛА все базовые семейства (Ridge/LogReg, CatBoost, XGB, MLP, ModernNCA, TabM, HGB, ET),
+    # и только ЗАТЕМ вторичные модели (lgb_huber/l1, lgb_et, xgb, huber, lasso), чтобы при сжатом бюджете ансамбль всегда был полным!
     rich_cats = [c for c in prep.cat_cols if c in X.columns and X[c].nunique() >= 30]  # флаги и короткие списки не в счёт
     late_cat = spec.task_type == "multiclass" and len(spec.classes) > 3 and len(rich_cats) < 3
     mc_many = spec.task_type == "multiclass" and len(spec.classes) >= 10
@@ -762,12 +788,12 @@ def final_stage(spec, prep, plan, X, Xt, y, cfg, researcher, writer, budget, wor
     if spec.task_type == "regression" and cfg.target_transform == "log1p" and spec.metric in ("rmse", "mse", "r2"):
         cfg_x = ModelConfig(**{**cfg.to_dict(), "target_transform": "none"})
 
-    def fit_extra(name, fn, kw, min_need=None, use_clean=False, data_override=None):
-        dyn_need = min(80.0, eval_t * 2 + 25) if min_need is None else min(min_need, max(6.0, eval_t * 3 + 6))
+    def fit_extra(name, fn, kw, min_need=None, use_clean=False, data_override=None, lim_frac: float = 0.45):
+        dyn_need = min(80.0, eval_t * 2 + 25) if min_need is None else min(min_need, max(4.0, 0.14 * budget.total))
         if left() < dyn_need:
             log(f"{name}: пропуск, мало времени ({left():.0f}s)")
             return
-        lim = min(left(), max(12.0 if min_need is not None else 25.0, left() * 0.45))
+        lim = min(left(), max(8.0 if min_need is not None else 20.0, left() * lim_frac))
         kwargs = dict(kw)
         if data_override is not None:
             Xf, Xtf, cf = data_override
@@ -809,42 +835,108 @@ def final_stage(spec, prep, plan, X, Xt, y, cfg, researcher, writer, budget, wor
     else:
         fit_extra("logreg", fit_linear, {"kind": "logreg", "top_cols": top_cols}, min_need=20.0)
     if not late_cat:
-        fit_extra("cat", fit_cat, cat_kw, min_need=40.0)
-        if is_mae_task:
-            fit_extra("cat_rmse", fit_cat, {**cat_kw, "loss_override": "RMSE", "seed": 2}, min_need=40.0)
-        if cfg_top_cat is not None and left() > 90.0:
+        if cfg_top_cat is not None:
+            # На широких таблицах (>200 колонок) cat_top на топ-150 в 4x быстрее и точнее, не тратим бюджет на таймаут по всем колонкам
             kw_top = {**cat_kw, "depth": top_cat_depth, "seed": 5}
             if is_mae_task:
                 kw_top["loss_override"] = "RMSE"
-            fit_extra("cat_top", fit_cat, kw_top, min_need=40.0, data_override=(X, Xt, cfg_top_cat))
+            fit_extra("cat_top", fit_cat, kw_top, min_need=35.0, data_override=(X, Xt, cfg_top_cat), lim_frac=0.58)
+            if left() > 180.0:
+                fit_extra("cat", fit_cat, cat_kw, min_need=40.0, lim_frac=0.45)
+        else:
+            fit_extra("cat", fit_cat, cat_kw, min_need=40.0, lim_frac=0.50)
+            if is_mae_task and any(r is not None and r.name == "cat" for r in results) and left() > 120.0:
+                fit_extra("cat_rmse", fit_cat, {**cat_kw, "loss_override": "RMSE", "seed": 2}, min_need=40.0)
+        if is_mape_task:
+            fit_extra("cat_mae", fit_cat, {**cat_kw, "loss_override": "MAE", "seed": 3}, min_need=40.0)
+    if is_qwk_task and left() > 12.0:
+        r_lo = safe_fit(fit_ordinal_reg, fit_lgb, X, y, Xt, plan, spec, cfg, N_JOBS, _lim(0.25, floor=20.0),
+                        lr=lr_main, es=150, seed=17, name="lgb_ord")
+        if r_lo is not None and r_lo.test is not None:
+            log(f"lgb_ord: {spec.metric}={r_lo.score:.5f} за {r_lo.seconds:.0f}s")
+            results.append(r_lo)
+            publish("lgb_ord")
+        if not late_cat and left() > 15.0:
+            r_co = safe_fit(fit_ordinal_reg, fit_cat, X, y, Xt, plan, spec, cfg_x, cat_kw["cat_cols"], N_JOBS,
+                            _lim(0.25, floor=20.0), lr=cat_kw["lr"], depth=cat_kw["depth"], seed=18, name="cat_ord")
+            if r_co is not None and r_co.test is not None:
+                log(f"cat_ord: {spec.metric}={r_co.score:.5f} за {r_co.seconds:.0f}s")
+                results.append(r_co)
+                publish("cat_ord")
+        if left() > 12.0:
+            r_mo = safe_fit(fit_ordinal_reg, fit_mlp, X_nn_cln, y, Xt_nn_cln, plan, spec, cfg_nn_cln, N_JOBS,
+                            _lim(0.20, floor=15.0), top_cols=top_cols, prep_mode="qt", seed=19, name="mlp_ord")
+            if r_mo is not None and r_mo.test is not None:
+                log(f"mlp_ord: {spec.metric}={r_mo.score:.5f} за {r_mo.seconds:.0f}s")
+                results.append(r_mo)
+                publish("mlp_ord")
     if is_mae_task:
-        fit_extra("xgb_ph", fit_xgb, {"lr": 0.04 if not big else 0.1, "depth": 6, "objective_override": "pseudohuber", "seed": 11}, min_need=40.0)
+        fit_extra("xgb_ph", fit_xgb, {"lr": 0.04 if not big else 0.1, "depth": 6, "objective_override": "pseudohuber", "seed": 11}, min_need=40.0, lim_frac=0.45)
     else:
-        fit_extra("xgb", fit_xgb, {"lr": xgb_lr, "depth": xgb_depth}, min_need=40.0)
-    fit_extra("hgb", fit_hgb, {"top_cols": top_cols}, min_need=25.0)
-    fit_extra("et", fit_et, {"top_cols": top_cols, "max_cols": 80} if len(X) > 100_000 else {}, min_need=25.0)
-    fit_extra("mlp", fit_mlp, {"top_cols": top_cols, "prep_mode": "qt"}, min_need=25.0, data_override=nn_cln_data)
+        fit_extra("xgb", fit_xgb, {"lr": xgb_lr, "depth": xgb_depth}, min_need=40.0, lim_frac=0.48)
+    # Гибридный рейтинг важности (rank LGBM + rank CatBoost) для нейросетей после обучения CatBoost
+    cat_r = next((r for r in results if r is not None and r.name in ("cat", "cat_top") and r.importance is not None), None)
+    nn_top_cols = top_cols
+    if top_cols is not None and cat_r is not None:
+        try:
+            imp_lgb = next((r.importance for r in results if r is not None and r.importance is not None and r.name.startswith("lgb")), None)
+            if imp_lgb is not None:
+                all_c = list(dict.fromkeys(list(top_cols) + list(cat_r.importance.index)))
+                r1 = imp_lgb.reindex(all_c).fillna(0.0).rank(ascending=False)
+                r2 = cat_r.importance.reindex(all_c).fillna(0.0).rank(ascending=False)
+                nn_top_cols = list((r1 + r2).sort_values().index)
+        except Exception:
+            nn_top_cols = top_cols
+    # На коротких бюджетах (<= 120s) быстрые деревья hgb/et идут раньше глубоких нейросетей;
+    # на нормальных бюджетах — ортогональные нейропарадигмы в порядке скорость/ROI: SwiGLU-ResNet -> ModernNCA -> TabM!
+    if budget.total <= 120.0:
+        fit_extra("hgb", fit_hgb, {"top_cols": top_cols}, min_need=20.0)
+        fit_extra("et", fit_et, {"top_cols": top_cols, "max_cols": 80} if len(X) > 100_000 else {}, min_need=20.0)
+    fit_extra("mlp", fit_mlp, {"top_cols": nn_top_cols, "prep_mode": "qt"}, min_need=25.0, data_override=nn_cln_data, lim_frac=0.62)
+    if left() > 14.0 and len(X) <= 600_000:
+        fit_extra("mnca", fit_mnca, {"top_cols": nn_top_cols, "seed": 21}, min_need=20.0, data_override=nn_cln_data, lim_frac=0.65)
+    if left() > 14.0 and len(X) <= 800_000:
+        fit_extra("tabm", fit_tabm, {"top_cols": nn_top_cols, "prep_mode": "qt", "seed": 31}, min_need=20.0, data_override=nn_cln_data, lim_frac=0.65)
+    if budget.total > 120.0:
+        fit_extra("hgb", fit_hgb, {"top_cols": top_cols}, min_need=25.0)
+        fit_extra("et", fit_et, {"top_cols": top_cols, "max_cols": 80} if len(X) > 100_000 else {}, min_need=25.0)
+    # DCN-v2 (Low-Rank Cross-Network + Deep SwiGLU): явные мультипликативные взаимодействия 2-3 порядка
+    if left() > 20.0 and len(X) <= 800_000:
+        fit_extra("dcn", fit_dcn, {"top_cols": nn_top_cols, "prep_mode": "qt", "seed": 41}, min_need=25.0, lim_frac=0.55)
     # Второе нейросетевое семейство Dual-View [Quantile + Standard] на полном X + дополнительные сиды при быстром обучении
     mlp_r = next((r for r in results if r is not None and r.name == "mlp" and r.test is not None), None)
-    if mlp_r is not None and mlp_r.seconds <= 90.0 and left() > 140.0:
-        fit_extra("mlp_dual", fit_mlp, {"top_cols": top_cols, "prep_mode": "dual", "loss_override": mlp_dual_loss, "seed": 100}, min_need=30.0)
-    if mlp_r is not None and mlp_r.seconds <= 75.0 and left() > 180.0:
+    if mlp_r is not None and mlp_r.seconds <= 90.0 and left() > 80.0:
+        fit_extra("mlp_dual", fit_mlp, {"top_cols": top_cols, "prep_mode": "dual", "loss_override": mlp_dual_loss, "seed": 100}, min_need=30.0, lim_frac=0.60)
+    if mlp_r is not None and mlp_r.seconds <= 75.0 and left() > 140.0:
         n_extra_mlp = 3 if (mlp_r.seconds <= 45.0 and left() > 360.0) else 2
         for ms in range(1, n_extra_mlp + 1):
-            if left() <= 120.0:
+            if left() <= 90.0:
                 break
-            fit_extra(f"mlp_s{ms}", fit_mlp, {"top_cols": top_cols, "prep_mode": "qt", "seed": ms}, min_need=35.0, data_override=nn_cln_data)
+            fit_extra(f"mlp_s{ms}", fit_mlp, {"top_cols": nn_top_cols, "prep_mode": "qt", "seed": ms}, min_need=35.0, data_override=nn_cln_data, lim_frac=0.55)
         md_r = next((r for r in results if r is not None and r.name == "mlp_dual" and r.test is not None), None)
-        if md_r is not None and md_r.seconds <= 60.0 and left() > 240.0:
+        if md_r is not None and md_r.seconds <= 60.0 and left() > 180.0:
             for ms in range(1, 3):
-                if left() <= 140.0:
+                if left() <= 110.0:
                     break
-                fit_extra(f"mlp_dual_s{ms}", fit_mlp, {"top_cols": top_cols, "prep_mode": "dual", "loss_override": mlp_dual_loss, "seed": 100 + ms}, min_need=35.0)
+                fit_extra(f"mlp_dual_s{ms}", fit_mlp, {"top_cols": top_cols, "prep_mode": "dual", "loss_override": mlp_dual_loss, "seed": 100 + ms}, min_need=35.0, lim_frac=0.55)
 
     # Tier 2: вторичные модели для усиления ансамбля (когда все базовые семейства уже обучены)
+    if (is_mae_task or is_mape_task) and left() > min(90.0, eval_t * 2 + 30):
+        if cfg.objective_variant != "huber":
+            cfg_alt = ModelConfig(**{**cfg.to_dict(), "objective_variant": "huber"})
+            alt_name = "lgb_huber"
+        else:
+            cfg_alt = ModelConfig(**{**cfg.to_dict(), "objective_variant": None})
+            alt_name = "lgb_l1"
+        r = safe_fit(fit_lgb, X, y, Xt, plan, spec, cfg_alt, N_JOBS, _lim(0.35, floor=60.0), lr=lr_main,
+                     es=200, seed=13, name=alt_name)
+        if r is not None and r.test is not None:
+            log(f"{alt_name}: {spec.metric}={r.score:.5f} итерации={r.iters} за {r.seconds:.0f}s")
+            results.append(r)
+            publish(alt_name)
     if left() > min(90.0, eval_t * 2 + 30):
         cfg_et = ModelConfig(**{**cfg.to_dict(), "lgb_params": {**cfg.lgb_params, "extra_trees": True}})
-        r = safe_fit(fit_lgb, X, y, Xt, plan, spec, cfg_et, N_JOBS, max(60.0, left() * 0.35), lr=lr_main,
+        r = safe_fit(fit_lgb, X, y, Xt, plan, spec, cfg_et, N_JOBS, _lim(0.35, floor=60.0), lr=lr_main,
                      es=200, seed=19, name="lgb_et")
         if r is not None and r.test is not None:
             log(f"lgb_et: {spec.metric}={r.score:.5f} итерации={r.iters} за {r.seconds:.0f}s")
@@ -888,7 +980,7 @@ def final_stage(spec, prep, plan, X, Xt, y, cfg, researcher, writer, budget, wor
         for sd in (0, 1):
             if left() < eval_t * 3 + 60:
                 break
-            r = safe_fit(fit_lgb, Xo, y, Xto, plan, spec, cfg, N_JOBS, max(60.0, left() * 0.25), lr=lr_main, es=200,
+            r = safe_fit(fit_lgb, Xo, y, Xto, plan, spec, cfg, N_JOBS, _lim(0.25, floor=60.0), lr=lr_main, es=200,
                          seed=sd, name=f"{nm}_s{sd}", offset_col=oc)
             if r is not None and r.test is not None:
                 log(f"{r.name} (поправка к {oc}): {spec.metric}={r.score:.5f} за {r.seconds:.0f}s")
@@ -910,36 +1002,36 @@ def final_stage(spec, prep, plan, X, Xt, y, cfg, researcher, writer, budget, wor
         p["feature_fraction"] = max(0.3, p.get("feature_fraction", 0.7) * 0.85)
         p["bagging_fraction"] = 0.75
         cfg2.lgb_params = p
-        return [safe_fit(fit_lgb, X, y, Xt, plan, spec, cfg2, N_JOBS, max(60.0, left() * 0.5), lr=lr_main, es=200,
+        return [safe_fit(fit_lgb, X, y, Xt, plan, spec, cfg2, N_JOBS, _lim(0.50, floor=60.0), lr=lr_main, es=200,
                          seed=k, name=f"lgb_s{k}")]
 
     def xgb_seed(k):
         depths = (6, 7, 5, 7, 6)
-        return [safe_fit(fit_xgb, X, y, Xt, plan, spec, cfg_x, N_JOBS, max(60.0, left() * 0.45),
+        return [safe_fit(fit_xgb, X, y, Xt, plan, spec, cfg_x, N_JOBS, _lim(0.45, floor=60.0),
                          lr=xgb_lr, depth=min(depths[k % len(depths)], 6) if (mc_wide or X.shape[1] > 100) else depths[k % len(depths)],
                          seed=k, name=f"xgb_s{k}")]
 
     def offset_seed(k):
-        return [safe_fit(fit_lgb, Xo, y, Xto, plan, spec, cfg, N_JOBS, max(60.0, left() * 0.25), lr=lr_main, es=200,
+        return [safe_fit(fit_lgb, Xo, y, Xto, plan, spec, cfg, N_JOBS, _lim(0.25, floor=60.0), lr=lr_main, es=200,
                          seed=k + 1, name=f"{nm}_s{k + 1}", offset_col=oc)
                 for nm, oc, Xo, Xto in offsets]
 
     def et_seed(k):
         kw_et = {"top_cols": top_cols, "max_cols": 80} if len(X) > 100_000 else {}
-        return [safe_fit(fit_et, X, y, Xt, plan, spec, cfg_x, N_JOBS, max(60.0, left() * 0.45), seed=k,
+        return [safe_fit(fit_et, X, y, Xt, plan, spec, cfg_x, N_JOBS, _lim(0.45, floor=60.0), seed=k,
                          name=f"et_s{k}", **kw_et)]
 
     def cat_seed(k):
         depths = (6, 7, 6, 7, 5)
         kw_k = {**cat_kw, "depth": depths[k % len(depths)]}
         return [safe_fit(fit_cat, X, y, Xt, plan, spec, cfg_x, kw_k.pop("cat_cols"), N_JOBS,
-                         max(60.0, left() * 0.45), seed=k, name=f"cat_s{k}", **kw_k)]
+                         _lim(0.45, floor=60.0), seed=k, name=f"cat_s{k}", **kw_k)]
 
     def cat_rmse_seed(k):
         depths = (6, 7, 6, 5)
         kw_k = {**cat_kw, "depth": depths[k % len(depths)], "loss_override": "RMSE"}
         return [safe_fit(fit_cat, X, y, Xt, plan, spec, cfg_x, kw_k.pop("cat_cols"), N_JOBS,
-                         max(60.0, left() * 0.45), seed=20 + k, name=f"cat_rmse_s{k}", **kw_k)]
+                         _lim(0.45, floor=60.0), seed=20 + k, name=f"cat_rmse_s{k}", **kw_k)]
 
     def cat_top_seed(k):
         if cfg_top_cat is None:
@@ -949,11 +1041,11 @@ def final_stage(spec, prep, plan, X, Xt, y, cfg, researcher, writer, budget, wor
         if is_mae_task:
             kw_k["loss_override"] = "RMSE"
         return [safe_fit(fit_cat, X, y, Xt, plan, spec, cfg_top_cat, kw_k.pop("cat_cols"), N_JOBS,
-                         max(60.0, left() * 0.45), seed=25 + k, name=f"cat_top_s{k}", **kw_k)]
+                         _lim(0.45, floor=60.0), seed=25 + k, name=f"cat_top_s{k}", **kw_k)]
 
     def xgb_ph_seed(k):
         depths = (6, 7, 5)
-        return [safe_fit(fit_xgb, X, y, Xt, plan, spec, cfg_x, N_JOBS, max(60.0, left() * 0.45),
+        return [safe_fit(fit_xgb, X, y, Xt, plan, spec, cfg_x, N_JOBS, _lim(0.45, floor=60.0),
                          lr=0.04 if not big else 0.1, depth=depths[k % len(depths)],
                          objective_override="pseudohuber", seed=30 + k, name=f"xgb_ph_s{k}")]
 
@@ -963,7 +1055,7 @@ def final_stage(spec, prep, plan, X, Xt, y, cfg, researcher, writer, budget, wor
         p["feature_fraction"] = max(0.3, p.get("feature_fraction", 0.7) * 0.85)
         p["bagging_fraction"] = 0.75
         cfg2.lgb_params = p
-        return [safe_fit(fit_lgb, X, y, Xt, plan, spec, cfg2, N_JOBS, max(60.0, left() * 0.4), lr=lr_main, es=200,
+        return [safe_fit(fit_lgb, X, y, Xt, plan, spec, cfg2, N_JOBS, _lim(0.40, floor=60.0), lr=lr_main, es=200,
                          seed=100 + k, name=f"lgb_huber_s{k}")]
 
     def lgb_l1_seed(k):
@@ -972,43 +1064,91 @@ def final_stage(spec, prep, plan, X, Xt, y, cfg, researcher, writer, budget, wor
         p["feature_fraction"] = max(0.3, p.get("feature_fraction", 0.7) * 0.85)
         p["bagging_fraction"] = 0.75
         cfg2.lgb_params = p
-        return [safe_fit(fit_lgb, X, y, Xt, plan, spec, cfg2, N_JOBS, max(60.0, left() * 0.4), lr=lr_main, es=200,
+        return [safe_fit(fit_lgb, X, y, Xt, plan, spec, cfg2, N_JOBS, _lim(0.40, floor=60.0), lr=lr_main, es=200,
                          seed=120 + k, name=f"lgb_l1_s{k}")]
 
     def hgb_seed(k):
-        return [safe_fit(fit_hgb, X, y, Xt, plan, spec, cfg_x, N_JOBS, max(60.0, left() * 0.35),
+        return [safe_fit(fit_hgb, X, y, Xt, plan, spec, cfg_x, N_JOBS, _lim(0.35, floor=60.0),
                          top_cols=top_cols, seed=40 + k, name=f"hgb_s{k}")]
 
     def mlp_seed(k):
-        return [safe_fit(fit_mlp, X_nn_cln, y, Xt_nn_cln, plan, spec, cfg_nn_cln, N_JOBS, max(60.0, left() * 0.3),
-                         top_cols=top_cols, prep_mode="qt", seed=10 + k, name=f"mlp_s{10 + k}")]
+        return [safe_fit(fit_mlp, X_nn_cln, y, Xt_nn_cln, plan, spec, cfg_nn_cln, N_JOBS, _lim(0.30, floor=60.0),
+                         top_cols=nn_top_cols, prep_mode="qt", seed=10 + k, name=f"mlp_s{10 + k}")]
 
     def mlp_dual_seed(k):
-        return [safe_fit(fit_mlp, X, y, Xt, plan, spec, cfg_x, N_JOBS, max(60.0, left() * 0.3),
+        return [safe_fit(fit_mlp, X, y, Xt, plan, spec, cfg_x, N_JOBS, _lim(0.30, floor=60.0),
                          top_cols=top_cols, prep_mode="dual", loss_override=mlp_dual_loss,
                          seed=110 + k, name=f"mlp_dual_s{10 + k}")]
 
+    def mnca_seed(k):
+        return [safe_fit(fit_mnca, X_nn_cln, y, Xt_nn_cln, plan, spec, cfg_nn_cln, N_JOBS, _lim(0.30, floor=45.0),
+                         top_cols=nn_top_cols, seed=210 + k, name=f"mnca_s{k}")]
+
+    def tabm_seed(k):
+        return [safe_fit(fit_tabm, X_nn_cln, y, Xt_nn_cln, plan, spec, cfg_nn_cln, N_JOBS, _lim(0.30, floor=45.0),
+                         top_cols=nn_top_cols, prep_mode="qt", seed=310 + k, name=f"tabm_s{k}")]
+
+    def dcn_seed(k):
+        return [safe_fit(fit_dcn, X, y, Xt, plan, spec, cfg_x, N_JOBS, _lim(0.30, floor=45.0),
+                         top_cols=nn_top_cols, prep_mode="qt", seed=410 + k, name=f"dcn_s{k}")]
+
     def lgb_et_seed(k):
         cfg2 = ModelConfig(**{**cfg.to_dict(), "lgb_params": {**cfg.lgb_params, "extra_trees": True}})
-        return [safe_fit(fit_lgb, X, y, Xt, plan, spec, cfg2, N_JOBS, max(60.0, left() * 0.35), lr=lr_main, es=200,
+        return [safe_fit(fit_lgb, X, y, Xt, plan, spec, cfg2, N_JOBS, _lim(0.35, floor=60.0), lr=lr_main, es=200,
                          seed=60 + k, name=f"lgb_et_s{k}")]
 
-    # Вес-ориентированный отбор семейств для мультисидирования: доучиваем сиды КАЖДОМУ семейству с весом >= 5% в бленде
-    # или близкому к лидеру (<= 5%), упорядочивая по текущему весу в ансамбле!
-    done = [r for r in results if r is not None and r.test is not None and np.isfinite(r.score)]
-    top = max(done, key=lambda r: r.score if direction(spec.metric) == "max" else -r.score).score if done else None
-    cur_w = state.get("written_weights") or {}
-    fam_w = {}
-    for wk, wv in cur_w.items():
-        base_f = re.sub(r"x\d+$", "", str(wk))
-        f = model_family(base_f)
-        fam_w[f] = fam_w.get(f, 0.0) + float(wv)
-    fam_best = {}
-    for r in done:
-        f = model_family(r.name)
-        if f not in fam_best or better(r.score, fam_best[f], spec.metric):
-            fam_best[f] = r.score
+    # 4.2в Двунаправленная кросс-парадигменная коррекция остатков (строго OOF, регрессия, >= 3000 строк)
+    if spec.task_type == "regression" and int(mask.sum()) >= 3000 and left() > 90.0:
+        try:
+            nn_fams = {"mlp", "mlp_dual", "tabm", "mnca", "dcn"}
+            gb_fams = {"lgb", "lgb_huber", "lgb_l1", "cat", "cat_rmse", "cat_top", "xgb", "xgb_ph", "hgb"}
+            sign_r = 1.0 if direction(spec.metric) == "max" else -1.0
+            ok_rs = [r for r in results if r is not None and r.test is not None and np.isfinite(r.score)
+                     and not np.isnan(r.oof[mask]).any()]
+            nn_rs = [r for r in ok_rs if model_family(r.name) in nn_fams]
+            gb_rs = [r for r in ok_rs if model_family(r.name) in gb_fams]
+            best_nn = max(nn_rs, key=lambda r: sign_r * r.score) if nn_rs else None
+            best_gb = max(gb_rs, key=lambda r: sign_r * r.score) if gb_rs else None
+            if best_nn is not None and best_gb is not None:
+                gap_nn = sign_r * (best_nn.score - best_gb.score) / max(abs(best_gb.score), 1e-9)
+                gap_gb = sign_r * (best_gb.score - best_nn.score) / max(abs(best_nn.score), 1e-9)
+                m_idx = np.where(mask)[0]
+                if gap_nn > 0.015 and not late_cat and plan.mode == "cv":
+                    # Neural >> GBDT: неглубокий сильно регуляризованный CatBoost учит OOF-остатки нейросети
+                    y_res = (y - best_nn.oof).astype(float)
+                    cfg_r = ModelConfig(**{**cfg_x.to_dict(), "target_transform": "none"})
+                    rc = safe_fit(fit_cat, X, y_res, Xt, plan, spec, cfg_r, cat_kw["cat_cols"], N_JOBS,
+                                  _lim(0.25, floor=30.0), lr=0.04, depth=4, l2_leaf_reg=25.0, seed=77,
+                                  name="res_neural_cat")
+                    if rc is not None and rc.test is not None:
+                        oof_c = best_nn.oof + rc.oof
+                        test_c = best_nn.test + rc.test
+                        sc_c = oof_score(spec.metric, spec.task_type, y, oof_c, plan=plan, mask=mask)
+                        if np.isfinite(sc_c):
+                            log(f"res_neural_cat ({best_nn.name}+CatBoost): {spec.metric}={sc_c:.5f} за {rc.seconds:.0f}s")
+                            results.append(FitResult(name="res_neural_cat", oof=oof_c, test=test_c, score=sc_c,
+                                                     fold_scores=[], iters=rc.iters, importance=None, seconds=rc.seconds))
+                            publish("res_neural_cat")
+                elif gap_gb > 0.015 and plan.mode == "cv" and len(X) <= 200_000:
+                    # GBDT >> Neural: TabR-режим — ModernNCA учит локальные OOF-остатки лучшего GBDT
+                    y_res = (y - best_gb.oof).astype(float)
+                    cfg_r = ModelConfig(**{**cfg_x.to_dict(), "target_transform": "none"})
+                    rm = safe_fit(fit_mnca, X, y_res, Xt, plan, spec, cfg_r, N_JOBS, _lim(0.25, floor=25.0),
+                                  top_cols=nn_top_cols, seed=78, name="res_gbdt_mnca")
+                    if rm is not None and rm.test is not None:
+                        oof_m = best_gb.oof + rm.oof
+                        test_m = best_gb.test + rm.test
+                        sc_m = oof_score(spec.metric, spec.task_type, y, oof_m, plan=plan, mask=mask)
+                        if np.isfinite(sc_m):
+                            log(f"res_gbdt_mnca ({best_gb.name}+ModernNCA): {spec.metric}={sc_m:.5f} за {rm.seconds:.0f}s")
+                            results.append(FitResult(name="res_gbdt_mnca", oof=oof_m, test=test_m, score=sc_m,
+                                                     fold_scores=[], iters=rm.iters, importance=None, seconds=rm.seconds))
+                            publish("res_gbdt_mnca")
+        except Exception:
+            log_exc("residual_correction")
 
+    # 4.3 Динамический ROI-аллокатор сидов: на каждом шаге пересчитываем веса в ансамбле и выбираем семейство
+    # с максимумом w_f / (sqrt(n_seeds_f) * sqrt(max(time_f, 5.0))), гарантируя >=3 сидов лидерам!
     cand_map = [
         ("cat_top", cat_top_seed, not late_cat and cfg_top_cat is not None),
         ("cat", cat_seed, not late_cat),
@@ -1023,44 +1163,70 @@ def final_stage(spec, prep, plan, X, Xt, y, cfg, researcher, writer, budget, wor
         ("et", et_seed, True),
         ("mlp", mlp_seed, True),
         ("mlp_dual", mlp_dual_seed, True),
+        ("tabm", tabm_seed, True),
+        ("mnca", mnca_seed, True),
+        ("dcn", dcn_seed, True),
+        ("lgb_offset", offset_seed, bool(offsets)),
     ]
-    picked = []
-    for f, fn, allowed in cand_map:
-        if not allowed or f not in fam_best:
-            continue
-        w_f = fam_w.get(f, 0.0)
-        close = top is not None and abs(fam_best[f] - top) <= 0.05 * max(abs(top), 1e-9)
-        if f == "lgb" or w_f >= 0.05 or close:
-            picked.append((w_f, 1 if close else 0, fn))
-    picked.sort(key=lambda x: (-x[0], -x[1]))
-    seeders = [fn for _, _, fn in picked] or [lgb_seed]
-    has_good_offset = any(
-        (f == "lgb_offset" or f.startswith("lgb_xoffset"))
-        and (fam_w.get(f, 0.0) >= 0.05 or (top is not None and abs(sc - top) <= 0.05 * max(abs(top), 1e-9)))
-        for f, sc in fam_best.items()
-    )
-    if has_good_offset:
-        seeders.append(offset_seed)
-    next_k = {fn: 1 for fn in seeders}
-    # на быстрых данных сидов больше: семейство поправки на WiDS из 14 моделей 33.76, из 28 — 33.58; на медленных
-    # данных раньше кончится время
+    next_k = {f: 1 for f, _, _ in cand_map}
     max_seeds = 30
 
+    def _pick_next_seeder():
+        done_cur = [r for r in results if r is not None and r.test is not None and np.isfinite(r.score)]
+        if not done_cur:
+            return "lgb", lgb_seed
+        top_s = max(done_cur, key=lambda r: r.score if direction(spec.metric) == "max" else -r.score).score
+        cur_w = state.get("written_weights") or {}
+        fam_w = {}
+        for wk, wv in cur_w.items():
+            base_f = re.sub(r"x\d+$", "", str(wk))
+            ff = model_family(base_f)
+            fam_w[ff] = fam_w.get(ff, 0.0) + float(wv)
+        fam_best, fam_cnt, fam_sec = {}, {}, {}
+        for r in done_cur:
+            ff = model_family(r.name)
+            fam_cnt[ff] = fam_cnt.get(ff, 0) + 1
+            fam_sec.setdefault(ff, []).append(float(r.seconds))
+            if ff not in fam_best or better(r.score, fam_best[ff], spec.metric):
+                fam_best[ff] = r.score
+        best_choice = None
+        best_prio = -1.0
+        for f, fn, allowed in cand_map:
+            if not allowed or next_k[f] > max_seeds or f not in fam_best:
+                continue
+            w_f = fam_w.get(f, 0.0)
+            close = abs(fam_best[f] - top_s) <= 0.05 * max(abs(top_s), 1e-9)
+            if not (f == "lgb" or w_f >= 0.04 or close):
+                continue
+            n_s = max(1, fam_cnt.get(f, 1))
+            t_f = float(np.median(fam_sec.get(f, [20.0])))
+            # Бонус лидерам ансамбля с < 3 сидами для снижения дисперсии
+            under_bonus = 1.6 if (w_f >= 0.10 and n_s < 3) else 1.0
+            prio = under_bonus * max(w_f, 0.03 if close else 0.015) / (np.sqrt(float(n_s)) * np.sqrt(max(t_f, 5.0)))
+            if prio > best_prio:
+                best_prio = prio
+                best_choice = (f, fn)
+        return best_choice
+
     def seed_rounds(frac_limit):
-        # семейства по очереди, у каждого свой номер сида; после доли бюджета frac_limit новые сиды не начинаются
-        while any(k <= max_seeds for k in next_k.values()):
-            for fn in seeders:
-                k = next_k[fn]
-                if k > max_seeds:
-                    continue
-                if not (left() > max(eval_t * 4, 120) and (k <= 3 or budget.frac_used() < frac_limit)):
-                    return
-                for r in fn(k):
-                    if r is not None and r.test is not None:
-                        log(f"{r.name}: {spec.metric}={r.score:.5f} за {r.seconds:.0f}s")
-                        results.append(r)
-                        publish(r.name)
-                next_k[fn] = k + 1
+        while True:
+            pick = _pick_next_seeder()
+            if pick is None:
+                return
+            f_name, fn = pick
+            k = next_k[f_name]
+            if not (left() > max(eval_t * 4, 120) and (k <= 3 or budget.frac_used() < frac_limit)):
+                return
+            any_ok = False
+            for r in fn(k):
+                if r is not None and r.test is not None:
+                    log(f"{r.name}: {spec.metric}={r.score:.5f} за {r.seconds:.0f}s")
+                    results.append(r)
+                    publish(r.name)
+                    any_ok = True
+            next_k[f_name] = k + 1
+            if not any_ok:
+                next_k[f_name] = max_seeds + 1  # семейство не уложилось — не зацикливаемся на нём
 
     seed_rounds(0.65 if late_cat else 1.0)
     if late_cat:
@@ -1086,6 +1252,18 @@ def final_stage(spec, prep, plan, X, Xt, y, cfg, researcher, writer, budget, wor
             log_exc("apply_zero_mape_hurdle")
     if not results:
         log("финальные модели не обучились — остаётся предыдущий submission")
+    if not (work / "final.json").exists():
+        base_r = researcher.best
+        bs = researcher.best_score
+        save_json(work / "final.json", {
+            "oof_score": float(bs) if (bs is not None and np.isfinite(bs)) else None,
+            "choice": "baseline_fallback" if shift.get("base_written") else "constant_fallback",
+            "weights": {"baseline": 1.0} if shift.get("base_written") else {},
+            "info": {},
+            "models": ([{"name": "baseline", "score": float(base_r.score) if np.isfinite(base_r.score) else None,
+                         "iters": list(base_r.iters), "seconds": round(float(base_r.seconds), 1)}]
+                       if base_r is not None else []),
+        })
 
 
 def write_report(work: Path, spec, plan, researcher, llm):

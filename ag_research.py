@@ -104,9 +104,15 @@ class Researcher:
         self.eval_times = []
         self.n_rows = len(prep.X)
         self.eval_lr = 0.1 if self.n_rows > 2000 else 0.05
-        self.constrained_fit = (spec.task_type == "regression" and plan.time_col is None
-                                and self.n_rows >= 400_000 and prep.X.shape[1] <= 24
-                                and self.budget.left() < 180.0)
+        n_cols = prep.X.shape[1]
+        n_classes = len(spec.classes) if spec.task_type == "multiclass" else 1
+        self.fast_ridge = (spec.task_type == "regression" and plan.time_col is None
+                           and self.n_rows >= 400_000 and n_cols <= 24 and self.budget.left() < 180.0)
+        expensive_multiclass = n_classes >= 6 and self.n_rows * min(n_cols, 128) * n_classes >= 1_500_000
+        self.constrained_fit = self.fast_ridge or (
+            plan.time_col is None and expensive_multiclass and self.budget.left() < 180.0
+        )
+        self.baseline_result = None
         self.llm_rounds = 0
         self.max_llm_rounds = 5
         self.since_llm = 0
@@ -576,6 +582,9 @@ numpy as np are available. Fix this error and any similar problems; keep all oth
             limit = max(5.0, remaining * 0.62)
         s, r = self.evaluate(X, self.cfg, "baseline", time_limit=limit, Xt=Xt,
                              share_budget=self.constrained_fit)
+        if (self.sub is None and s is not None and np.isfinite(s) and r.test is not None
+                and self.constrained_fit):
+            self.baseline_result = r
         if on_result is not None and r.test is not None:
             try:
                 on_result(r)

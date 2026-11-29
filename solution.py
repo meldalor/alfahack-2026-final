@@ -703,6 +703,13 @@ def final_stage(spec, prep, plan, X, Xt, y, cfg, researcher, writer, budget, wor
     def left():
         return budget.left() - reserve
 
+    early = researcher.baseline_result
+    if early is not None and row_w is None:
+        results.append(early)
+        publish(early.name)
+        if left() < 5.0:
+            return
+
     crossed = None
     ref = researcher.best_score
     if (left() > 12 and prep.time_col is None and spec.task_type == "binary"
@@ -721,7 +728,7 @@ def final_stage(spec, prep, plan, X, Xt, y, cfg, researcher, writer, budget, wor
     big = len(X) > 300_000
     lr_main = 0.05 if big else 0.03
     bounded = researcher.constrained_fit
-    if bounded and left() >= 12.0:
+    if researcher.fast_ridge and left() >= 12.0:
         r = safe_fit(fit_linear, X, y, Xt, plan, spec, cfg, N_JOBS, min(30.0, left() * 0.50),
                      name="ridge", max_fit_rows=150_000)
         if r is not None and r.test is not None:
@@ -835,7 +842,7 @@ def final_stage(spec, prep, plan, X, Xt, y, cfg, researcher, writer, budget, wor
 
     # Tier 1: базовые разнообразные семейства
     if spec.task_type == "regression":
-        if not bounded:
+        if not researcher.fast_ridge:
             fit_extra("ridge", fit_linear, {"kind": "ridge", "top_cols": top_cols}, min_need=15.0)
     else:
         fit_extra("logreg", fit_linear, {"kind": "logreg", "top_cols": top_cols}, min_need=20.0)

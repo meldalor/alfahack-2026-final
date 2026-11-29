@@ -186,6 +186,16 @@ class FinalTests(unittest.TestCase):
         np.testing.assert_array_equal(r.test, y[:8])
         self.assertTrue(r.config["time_cut"])
 
+    def test_research_feature_names_are_safe_and_collision_free(self):
+        from ag_research import safe_block_names
+
+        columns = ['title[ru]:x', 'title_ru_x', 'plain']
+        names = safe_block_names(columns, ['title_ru_x', 'title_ru_x__h3'], 3)
+        self.assertEqual(list(names.values()), ['title_ru_x__h3_', 'title_ru_x__h3__', 'plain'])
+        train = pd.DataFrame([[1, 2, 3]], columns=columns)
+        holdout = pd.DataFrame([[4, 5, 6]], columns=columns)
+        self.assertEqual(list(train.rename(columns=names)), list(holdout.rename(columns=names)))
+
     def test_metric_and_deadline(self):
         self.assertEqual(parse_metric('Метрика: PR-AUC')[0],'average_precision')
         self.assertEqual(lgb_objective('binary','average_precision',2)['metric'],'average_precision')

@@ -69,6 +69,22 @@ def transform_target_safe(y, how):
     return np.log1p(np.clip(y, 0, None)) if how == "log1p" else y
 
 
+def safe_block_names(columns, existing, hypothesis):
+    used = set(existing)
+    renamed = {}
+    for column in columns:
+        if column in renamed:
+            continue
+        name = re.sub(r"[^\w]+", "_", str(column)) or "feature"
+        if name in used:
+            name = f"{name}__h{hypothesis}"
+        while name in used:
+            name += "_"
+        used.add(name)
+        renamed[column] = name
+    return renamed
+
+
 class Researcher:
     def __init__(self, spec, prep, plan, llm, budget, n_jobs, work: Path, llm_hints=None):
         self.spec, self.prep, self.plan, self.llm = spec, prep, plan, llm
@@ -611,8 +627,8 @@ numpy as np are available. Fix this error and any similar problems; keep all oth
             return False
         if block is not None:
             # одинаковые имена у разных гипотез (например, история по разным ключам) не должны склеиваться
-            existing = set(self.frames()[0].columns)
-            ren = {c: f"{c}__h{hid}" for c in block[0].columns if c in existing}
+            names = safe_block_names(block[0].columns, self.frames()[0].columns, hid)
+            ren = {c: name for c, name in names.items() if c != name}
             if ren:
                 block = (block[0].rename(columns=ren), block[1].rename(columns=ren))
         X, _ = self.frames(extra=block)

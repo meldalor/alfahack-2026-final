@@ -13,6 +13,57 @@ from solution import SubmissionWriter, HARD_LIMIT, TIME_BUDGET
 
 
 class FinalTests(unittest.TestCase):
+    def test_entity_history_overlapping_times_ignore_ties_and_future_labels(self):
+        from ag_features import detect_time_split, entity_periods, op_entity_history
+
+        tr = pd.DataFrame({"clock": np.arange(100, dtype=float), "group": "g"})
+        te = pd.DataFrame({"clock": [10, *range(100, 120)], "group": "g"})
+        self.assertEqual(detect_time_split(tr, te, ["group"]), "clock")
+        ta, tb = entity_periods(tr, te, "clock")
+        y = np.zeros(100)
+        _, first = op_entity_history(tr, te, y, ["group"], "clock", ta, tb)
+        y[10:] = 1
+        _, changed = op_entity_history(tr, te, y, ["group"], "clock", ta, tb)
+        pd.testing.assert_series_equal(first.iloc[0], changed.iloc[0])
+        self.assertEqual(changed.hist__mean.iloc[0], 0.0)
+        self.assertEqual(changed.hist__cnt.iloc[0], 10.0)
+        self.assertEqual(changed.hist__cnt.iloc[1], 100.0)
+
+    def test_writer_preserves_strict_prefix_for_each_target_and_template_order(self):
+        tr_clock = np.array([0, 1, 10, 10, 11], dtype=float)
+        te_clock = np.array([10, 12, 0], dtype=float)
+        test = pd.DataFrame({"id": [5, 7, 9]})
+        sample = pd.DataFrame({"id": [7, 9, 5]})
+        reg = TaskSpec("", "", id_col="id", target="value", sub_columns=["id", "value", "label"],
+                       extra_targets=["label"])
+        cls = TaskSpec("", "", id_col="id", target="label", task_type="binary", metric="f1",
+                       output_kind="label", classes=[0, 1])
+        with tempfile.TemporaryDirectory() as d:
+            out = Path(d) / "submission.csv"
+            for poisoned in ([1, 3, 10, 11, 12], [1, 3, 1000, 2000, 3000]):
+                writer = SubmissionWriter(out, reg, test, sample)
+                writer.protect_temporal_rows(tr_clock, te_clock, np.asarray(poisoned), reg)
+                writer.protect_temporal_rows(tr_clock, te_clock, np.array([1, 1, 0, 0, 0]), cls)
+                writer.set_values(np.array([700, 800, 900]), train_y=np.array([500, 850]), spec=reg)
+                writer.set_values(np.tile([0.2, 0.8], (3, 1)), decision={"threshold": 0.99}, spec=cls)
+                writer.flush()
+                saved = pd.read_csv(out)
+                self.assertEqual(saved.id.tolist(), [7, 9, 5])
+                self.assertEqual(saved.value.tolist(), [800.0, 0.0, 2.0])
+                self.assertEqual(saved.label.tolist(), [0, 0, 1])
+
+    def test_raw_named_clock_protects_first_fallback_only_for_overlap(self):
+        from ag_features import raw_temporal_overlap
+
+        stamps = pd.date_range("2025-01-01", periods=130, freq="h")
+        tr = pd.DataFrame({"event_time": stamps[:100]})
+        te = pd.DataFrame({"event_time": stamps[100:125]})
+        self.assertIsNone(raw_temporal_overlap(tr, te))
+        te.loc[0, "event_time"] = stamps[10]
+        clocks = raw_temporal_overlap(tr, te)
+        self.assertIsNotNone(clocks)
+        self.assertEqual(clocks[0].iloc[10], clocks[1].iloc[0])
+
     def test_transitive_join_and_order(self):
         tr = pd.DataFrame({'event_id':[9, 2], 'ad_id':[20, 10], 'y':[1, 0]})
         te = pd.DataFrame({'event_id':[8], 'ad_id':[10]})
@@ -87,12 +138,77 @@ class FinalTests(unittest.TestCase):
         self.assertEqual(a.sensor__v.tolist(),[102,2])  # 02:10 -> completed 01:00-02:00 (102 / 2)
         self.assertTrue(pd.isna(b.sensor__v.iloc[0]))
 
+    def test_aligned_temporal_keys_use_only_completed_intervals(self):
+        stamps = pd.date_range("2025-01-01", periods=20, freq="h")
+        dim = pd.DataFrame({"timestamp": stamps, "value": np.arange(len(stamps), dtype=float)})
+        tr = pd.DataFrame({"row_id": [2, 0], "timestamp": stamps[[2, 0]], "y": [0, 1]})
+        te = pd.DataFrame({"row_id": [4, 5], "timestamp": stamps[[4, 5]]})
+
+        a, b = enrich(tr, te, {"panel": dim})
+        self.assertEqual(a.row_id.tolist(), [2, 0])
+        self.assertEqual(a.panel__matched.tolist(), [1, 0])
+        self.assertEqual(a.panel__value.iloc[0], 1)
+        self.assertTrue(pd.isna(a.panel__value.iloc[1]))
+        self.assertEqual(b.panel__value.tolist(), [3, 4])
+
+        poisoned = dim.copy()
+        poisoned.loc[poisoned.timestamp >= stamps[2], "value"] = 99_999.0
+        a_poisoned, _ = enrich(tr, te, {"panel": poisoned})
+        pd.testing.assert_frame_equal(a, a_poisoned)
+
+    def test_temporal_lookup_separates_mixed_cadences_and_unknown_groups(self):
+        fast = pd.date_range("2025-01-01", periods=54, freq="30min")
+        slow = pd.date_range("2025-01-01", periods=6, freq="h")
+        dim = pd.concat([
+            pd.DataFrame({"group_id": "fast", "timestamp": fast, "v": np.arange(len(fast)) + 100}),
+            pd.DataFrame({"group_id": "slow", "timestamp": slow, "v": np.arange(len(slow))}),
+            pd.DataFrame({"group_id": "unknown", "timestamp": slow[:2], "v": [900, 999]}),
+        ])
+        tr = pd.DataFrame({"group_id": ["slow", "fast", "unknown"],
+                           "timestamp": [fast[5], fast[5], slow[1]], "y": [0, 1, 2]})
+        te = pd.DataFrame({"group_id": ["slow", "fast"], "timestamp": [fast[6], fast[6]]})
+
+        a, b = enrich(tr, te, {"panel": dim})
+        self.assertEqual(a.group_id.tolist(), tr.group_id.tolist())
+        np.testing.assert_equal(a.panel__v.to_numpy(), [1, 104, np.nan])
+        self.assertEqual(b.panel__v.tolist(), [2, 105])
+        self.assertEqual(a.panel__matched.tolist(), [1, 1, 0])
+        poisoned = dim.copy()
+        poisoned.loc[(poisoned.group_id == "slow") & (poisoned.timestamp >= slow[2]), "v"] = 99_999
+        after, _ = enrich(tr, te, {"panel": poisoned})
+        pd.testing.assert_frame_equal(a, after)
+
+    def test_time_alias_fk_only_joins_completed_intervals(self):
+        stamps = pd.date_range("2025-01-01", periods=6, freq="h")
+        dim = pd.DataFrame({"recorded_at": stamps, "v": np.arange(len(stamps))})
+        tr = pd.DataFrame({"event_time": stamps[[0, 2]], "y": [0, 1]})
+        te = pd.DataFrame({"event_time": stamps[[3, 4]]})
+        meta = {"foreign_keys": [{"src_table": "train", "src_col": "event_time",
+                                  "dst_table": "panel", "dst_col": "recorded_at"}]}
+
+        a, b = enrich(tr, te, {"panel": dim}, meta=meta)
+        self.assertEqual(a.event_time.tolist(), tr.event_time.tolist())
+        np.testing.assert_equal(a.panel__v.to_numpy(), [np.nan, 1])
+        self.assertEqual(b.panel__v.tolist(), [2, 3])
+
+    def test_irregular_exact_event_keys_use_strict_event_history(self):
+        stamps = pd.Timestamp("2025-01-01") + pd.to_timedelta([0, 5, 13, 20, 55], unit="min")
+        dim = pd.DataFrame({"user_id": "u", "timestamp": stamps, "amount": [10, 20, 30, 40, 999]})
+        tr = pd.DataFrame({"user_id": "u", "timestamp": stamps[[1, 2]], "y": [0, 1]})
+        te = pd.DataFrame({"user_id": ["u"], "timestamp": stamps[[4]]})
+
+        a, b = enrich(tr, te, {"activity": dim})
+        self.assertEqual(a.activity__hist_count.tolist(), [1, 2])
+        self.assertEqual(a.activity__amount__hist_last.tolist(), [10, 20])
+        self.assertEqual(b.activity__amount__hist_last.tolist(), [40])
+        self.assertNotIn("activity__amount", b.columns)
+
     def test_duplicate_composite_keys_are_removed(self):
         stamps=pd.date_range('2025-01-01',periods=60,freq='h').astype(str).tolist()
         dim=pd.DataFrame({'district_id':['a']*60+['b']*60,'timestamp':stamps*2,'v':list(range(120))})
         dim=pd.concat([dim,pd.DataFrame({'district_id':['a'],'timestamp':[stamps[0]],'v':[999]})],ignore_index=True)
-        tr=pd.DataFrame({'district_id':['a','b'],'timestamp':[stamps[0]]*2,'y':[0,1]})
-        te=pd.DataFrame({'district_id':['a'],'timestamp':[stamps[1]]})
+        tr=pd.DataFrame({'district_id':['a','b'],'timestamp':[stamps[1]]*2,'y':[0,1]})
+        te=pd.DataFrame({'district_id':['a'],'timestamp':[stamps[2]]})
         a,b=enrich(tr,te,{'sensor':dim})
         self.assertTrue(pd.isna(a.sensor__v.iloc[0]))
         self.assertEqual(a.sensor__v.iloc[1],60)
@@ -145,6 +261,83 @@ class FinalTests(unittest.TestCase):
             (own/'sample_submission.csv').write_text('id,y\n2,0\n')
             self.assertEqual(Path(find_files(task,task.read_text(),search_parent=False)['sample']),own/'sample_submission.csv')
 
+    def test_lgb_time_slices_cover_all_validation_folds(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from ag_models import ModelConfig, fit_lgb
+
+        X = pd.DataFrame({"x": np.arange(120, dtype=float)})
+        y = X.x.to_numpy()
+        plan = make_plan(X, y, "regression", n_folds=3)
+        spec = TaskSpec("", "", "id", "y", task_type="regression", metric="mae")
+        now = [100.0]
+        stops = []
+
+        class Model:
+            best_iteration = 1
+
+            def predict(self, frame, **kwargs):
+                return frame.x.to_numpy()
+
+            def feature_importance(self, kind):
+                return [1]
+
+        def train(*args, callbacks, **kwargs):
+            import lightgbm as lgb
+
+            env = SimpleNamespace(iteration=1, evaluation_result_list=[])
+            now[0] += 12.1 if not stops else 0.1
+            try:
+                callbacks[-1](env)
+            except lgb.callback.EarlyStopException:
+                stops.append(env.iteration)
+            return Model()
+
+        with patch("ag_models.time.time", side_effect=lambda: now[0]), patch("lightgbm.train", side_effect=train):
+            r = fit_lgb(X, y, X.head(8), plan, spec, ModelConfig(), 1, 36, share_budget=True)
+        self.assertEqual(stops, [1])
+        self.assertEqual(len(r.iters), 3)
+        np.testing.assert_array_equal(r.oof, y)
+        np.testing.assert_array_equal(r.test, y[:8])
+        self.assertTrue(r.config["time_cut"])
+
+    def test_completed_baseline_is_published_when_time_is_spent(self):
+        import json
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+
+        from ag_models import FitResult, ModelConfig
+        from ag_utils import Budget, elapsed
+        from solution import final_stage
+
+        X = pd.DataFrame({"x": np.arange(60, dtype=float)})
+        Xt = X.head(4).copy()
+        y = X.x.to_numpy()
+        plan = make_plan(X, y, "regression", n_folds=3)
+        spec = TaskSpec("", "", "id", "y", task_type="regression", metric="mae")
+        candidate = FitResult("baseline", y.copy(), y[:4].copy(), 0.0, [0.0] * 3, [1] * 3, None, 50.0)
+        researcher = SimpleNamespace(eval_times=[50.0], baseline_result=candidate, constrained_fit=False)
+        for remaining in (-1.0, 25.0):
+            with self.subTest(remaining=remaining), tempfile.TemporaryDirectory() as work:
+                writer = Mock()
+                final_stage(spec, SimpleNamespace(), plan, X, Xt, y, ModelConfig(), researcher,
+                            writer, Budget(elapsed() + remaining), Path(work), X)
+                report = json.loads((Path(work) / "final.json").read_text())
+                self.assertEqual(report["choice"], "baseline")
+                self.assertEqual(report["oof_score"], 0.0)
+                np.testing.assert_array_equal(writer.write.call_args.args[0], y[:4])
+
+    def test_research_feature_names_are_safe_and_collision_free(self):
+        from ag_research import safe_block_names
+
+        columns = ['title[ru]:x', 'title_ru_x', 'plain']
+        names = safe_block_names(columns, ['title_ru_x', 'title_ru_x__h3'], 3)
+        self.assertEqual(list(names.values()), ['title_ru_x__h3_', 'title_ru_x__h3__', 'plain'])
+        train = pd.DataFrame([[1, 2, 3]], columns=columns)
+        holdout = pd.DataFrame([[4, 5, 6]], columns=columns)
+        self.assertEqual(list(train.rename(columns=names)), list(holdout.rename(columns=names)))
+
     def test_metric_and_deadline(self):
         self.assertEqual(parse_metric('Метрика: PR-AUC')[0],'average_precision')
         self.assertEqual(lgb_objective('binary','average_precision',2)['metric'],'average_precision')
@@ -156,6 +349,51 @@ class FinalTests(unittest.TestCase):
         self.assertEqual(plan.mode,'refit')
         for tr,va in plan.folds:
             self.assertLess(X.t.iloc[tr].max(),X.t.iloc[va].min())
+
+    def test_short_temporal_plan_and_missing_quantile_timestamp(self):
+        from ag_features import time_periods
+
+        X = pd.DataFrame({"t": np.repeat(np.arange(7, dtype=float), 10)})
+        X.loc[8, "t"] = np.nan
+        plan = make_plan(X, np.arange(len(X)), "regression", time_col="t")
+        self.assertEqual(plan.mode, "refit")
+        tr, va = plan.folds[0]
+        self.assertLess(X.t.iloc[tr].max(), X.t.iloc[va].min())
+        self.assertNotIn(8, np.r_[tr, va])
+        periods = time_periods(pd.Series(np.r_[np.arange(100), np.nan]))
+        self.assertTrue(pd.isna(periods.iloc[-1]))
+
+    def test_future_categories_cannot_change_the_training_schema(self):
+        from ag_features import prepare
+
+        train = pd.DataFrame({
+            "event_id": np.arange(80),
+            "timestamp": pd.date_range("2025-01-01", periods=80, freq="D"),
+            "kind": np.tile(np.arange(8), 10),
+            "y": np.arange(80, dtype=float),
+        })
+        test = pd.DataFrame({
+            "event_id": np.arange(80, 96),
+            "timestamp": pd.date_range("2025-03-22", periods=16, freq="D"),
+            "kind": np.tile(np.arange(8), 2),
+        })
+        spec = TaskSpec("", "", id_col="event_id", target="y", task_type="regression", metric="mae", cat_hint=["kind"])
+        baseline = prepare(train, test, spec)
+        poisoned = prepare(train, test.assign(kind=test.kind + 900), spec)
+        pd.testing.assert_frame_equal(baseline.X, poisoned.X)
+        self.assertIn("kind", baseline.cat_cols)
+        self.assertTrue(poisoned.Xt.kind.isna().all())
+
+    def test_date_feature_schema_depends_on_train_only(self):
+        from ag_features import _expand_datetime
+
+        train = pd.date_range("2025-01-01", periods=21, freq="D").to_series()
+        early = pd.Series(pd.date_range("2025-02-01", periods=10, freq="D"))
+        future = early + pd.Timedelta(hours=5, minutes=40)
+        a1, b1 = _expand_datetime("obs", train, early)
+        a2, b2 = _expand_datetime("obs", train, future)
+        pd.testing.assert_frame_equal(a1, a2)
+        self.assertEqual(list(b1), list(b2))
 
     def test_temporal_ffill_uses_only_past_values(self):
         stamps=pd.date_range('2025-01-01',periods=5,freq='h').astype(str).tolist()
@@ -180,6 +418,23 @@ class FinalTests(unittest.TestCase):
         self.assertEqual(a.city_events__attendance.iloc[0],5000.)
         self.assertEqual(b.city_events__active_count.iloc[0],0.)
 
+    def test_interval_does_not_attach_an_event_at_its_exact_start(self):
+        train = pd.DataFrame({
+            "group_id": ["a", "a"],
+            "timestamp": ["2025-01-01 10:00:00", "2025-01-01 10:00:01"],
+            "target": [0, 1],
+        })
+        test = pd.DataFrame({"group_id": ["a"], "timestamp": ["2025-01-01 12:30:00"]})
+        events = pd.DataFrame({
+            "group_id": ["a"],
+            "start_timestamp": ["2025-01-01 10:00:00"],
+            "end_timestamp": ["2025-01-01 12:00:00"],
+            "value": [7],
+        })
+        a, b = enrich(train, test, {"calendar": events})
+        self.assertEqual(a.calendar__active_count.tolist(), [0.0, 1.0])
+        self.assertEqual(b.calendar__active_count.tolist(), [0.0])
+
     def test_fit_linear_regression_and_binary(self):
         from ag_models import fit_linear, ModelConfig
         rng=np.random.default_rng(0)
@@ -201,6 +456,19 @@ class FinalTests(unittest.TestCase):
         self.assertIsNotNone(res_c)
         self.assertGreater(res_c.score,0.95)
         self.assertEqual(res_c.test.shape,(len(Xt),2))
+
+    def test_budgeted_ridge_fits_subsamples_and_validates_every_row(self):
+        from ag_models import ModelConfig, fit_linear
+
+        rng = np.random.default_rng(32)
+        X = pd.DataFrame(rng.normal(size=(420, 3)), columns=list("abc"))
+        y = 2.0 * X.a.to_numpy() - 3.0 * X.c.to_numpy() + 4.0
+        plan = make_plan(X, y, "regression", n_folds=3)
+        spec = TaskSpec("", "", "id", "y", task_type="regression", metric="mae")
+        result = fit_linear(X, y, X.head(12), plan, spec, ModelConfig(), 1, 6.0, max_fit_rows=64)
+        self.assertLess(result.score, 0.08)
+        self.assertTrue(np.isfinite(result.oof).all())
+        self.assertEqual(result.test.shape, (12,))
 
     def test_one_to_many_static_and_causal_aggregation(self):
         # Static one-to-many child table (no timestamps)
@@ -424,11 +692,20 @@ class FinalTests(unittest.TestCase):
         s_tr2,s_te2=causal_stream_features(tr,te_poison,exclude={'y','event_id'})
         pd.testing.assert_frame_equal(s_tr1,s_tr2)
         pd.testing.assert_frame_equal(s_te1.iloc[:52],s_te2.iloc[:52])
-        # Density-mismatch guard: test 10x sparser than train -> must cleanly return 0 columns
-        ts_sparse=pd.date_range('2025-02-01 00:00:00',periods=200,freq='5h')
-        te_sp=te.copy(); te_sp['timestamp']=ts_sparse.astype(str)
-        st_a,st_b=causal_stream_features(tr,te_sp,exclude={'y','event_id'})
-        self.assertEqual(st_a.shape[1],0); self.assertEqual(st_b.shape[1],0)
+        # A sustained density mismatch suppresses rows only after the prefix exposes it.
+        ts_sparse = pd.date_range('2025-02-01 00:00:00', periods=200, freq='5h')
+        te_sp = te.copy()
+        te_sp['timestamp'] = ts_sparse.astype(str)
+        st_a, st_b = causal_stream_features(tr, te_sp, exclude={'y', 'event_id'})
+        pd.testing.assert_frame_equal(st_a, s_tr1)
+        self.assertTrue(st_b.iloc[:32]['stream__cnt_60m'].notna().all())
+        self.assertTrue(st_b.iloc[32:].isna().all().all())
+
+        moved = te.copy()
+        moved.loc[80:, 'timestamp'] = '2030-01-01 11:00:00'
+        past_train, past_test = causal_stream_features(tr, moved, exclude={'y', 'event_id'})
+        pd.testing.assert_frame_equal(past_train, s_tr1)
+        pd.testing.assert_frame_equal(past_test.iloc[:80], s_te1.iloc[:80])
 
     def test_cross_group_sys_mean_and_nowcast_zero_future_leak(self):
         from ag_features import detect_time_split, prepare
@@ -1337,6 +1614,28 @@ class Pool5HarnessTests(unittest.TestCase):
         self.assertIn('deliberate_leak', report['events']['changed'])
         self.assertIn('deliberate_leak', report['combined']['changed'])
 
+    def test_release_database_audit_requires_full_result_and_matching_source(self):
+        import json
+
+        from tools.release_check import check_db_audit_output, source_fingerprint
+
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            source = root / "solution.py"
+            source.write_text("print(1)\n")
+            (root / "requirements.txt").write_text("numpy==1.26.4\n")
+            results = {mode: {"compared": 10, "changed": []} for mode in ("sensors", "events", "combined")}
+            prefix = f"AUDIT_SOURCE={source_fingerprint(root)}\nAUDIT_JSON="
+            output = prefix + json.dumps(results)
+            self.assertEqual(check_db_audit_output(output, root), results)
+
+            results["sensors"]["compared"] = 0
+            with self.assertRaises(ValueError):
+                check_db_audit_output(prefix + json.dumps(results), root)
+            source.write_text("print(2)\n")
+            with self.assertRaises(ValueError):
+                check_db_audit_output(output, root)
+
     def test_release_zip_rejects_bad_content(self):
         import zipfile
         from tools.release_check import audit_zip
@@ -1679,5 +1978,153 @@ class Pool5HarnessTests(unittest.TestCase):
         self.assertIn('empty_txt__tfidf0', a.columns)
         self.assertTrue(np.isfinite(a.to_numpy(dtype=float)).all())
         self.assertTrue(np.isfinite(b.to_numpy(dtype=float)).all())
+
+
+class OrdinalDecisionTests(unittest.TestCase):
+    def test_posterior_mean_decodes_intermediate_classes(self):
+        from ag_ensemble import choose_qwk_ordinal
+        from ag_metrics import decide
+        from ag_models import FoldPlan
+
+        y = np.tile(np.arange(5), 90)
+        p = np.zeros((len(y), 5))
+        p[:, 4] = y / 4
+        p[:, 0] = 1 - p[:, 4]
+        rows = np.arange(len(y))
+        folds = [(rows[rows % 3 != i], rows[rows % 3 == i]) for i in range(3)]
+        mask = np.ones(len(y), dtype=bool)
+        plan = FoldPlan(folds, "cv", mask)
+
+        rule = choose_qwk_ordinal(y, mask, p, plan, weight_power=0.5)
+        self.assertIsNotNone(rule)
+        self.assertGreater(rule["ordinal_oof"], rule["weighted_oof"])
+        np.testing.assert_array_equal(decide(p, "qwk", rule), y)
+        np.testing.assert_array_equal(decide(p, "accuracy", rule), np.argmax(p, axis=1))
+
+        self.assertIsNone(choose_qwk_ordinal(y, mask, np.eye(5)[y], plan))
+        self.assertIsNone(choose_qwk_ordinal(y, mask, p, FoldPlan(folds, "refit", mask, time_col="time")))
+
+
+
+class CrossedCategoryTests(unittest.TestCase):
+    def test_train_only_dictionaries_back_off_for_unseen_pairs(self):
+        from ag_models import _crossed_cat_matrix
+
+        train = pd.DataFrame({
+            "left": pd.Categorical(["a", "a", "b", "b"], categories=["a", "b", "never_observed"]),
+            "right": [1, 1, 2, 2],
+        })
+        train = pd.concat([train.assign(right=train["right"] + k * 2) for k in range(4)], ignore_index=True)
+        test = pd.DataFrame({
+            "left": ["a", "never_observed", "a"],
+            "right": [1, 1, 2],
+        })
+        a, b = _crossed_cat_matrix(train, test, ["left", "right"])
+        self.assertEqual(a.shape[1], 18)
+        self.assertEqual(b.getnnz(axis=1).tolist(), [3, 1, 2])
+
+    def test_recurring_integer_pairs_are_learned_and_temporal_tasks_skip(self):
+        from ag_models import ModelConfig, _crossed_cat_columns, fit_crossed_cats
+
+        rng = np.random.default_rng(4)
+        left = np.tile(np.repeat(np.arange(96), 24), 8)
+        right = np.tile(np.arange(24), 96 * 8)
+        X = pd.DataFrame({"a": left, "b": right, "sequence": np.arange(len(left)), "continuous": rng.normal(size=len(left))})
+        labels = rng.integers(0, 2, size=(96, 24))
+        y = labels[left, right]
+        self.assertEqual(_crossed_cat_columns(X), ["a", "b"])
+        Xt = X.iloc[:4].copy()
+        Xt.loc[3, ["a", "b"]] = [999, 999]
+        plan = make_plan(X, y, "binary", n_folds=3)
+        spec = TaskSpec("", "", task_type="binary", metric="roc_auc", classes=[0, 1])
+        result = fit_crossed_cats(X, y, Xt, plan, spec, ModelConfig(), 1, 5)
+        self.assertIsNotNone(result)
+        self.assertGreater(result.score, 0.94)
+        self.assertTrue(np.isfinite(result.test).all())
+        np.testing.assert_allclose(result.test.sum(1), 1)
+        plan.time_col = "sequence"
+        self.assertIsNone(fit_crossed_cats(X, y, Xt, plan, spec, ModelConfig(), 1, 5))
+
+
+
+class TemporalFoldWeightTests(unittest.TestCase):
+    def test_later_labels_and_times_cannot_change_past_fit_or_validation_weights(self):
+        from ag_models import FoldPlan, ModelConfig, _fit_weight_functions, sample_weights
+
+        y = np.array([0, 0, 0, 1, 1, 1, 1, 1])
+        times = np.arange(len(y), dtype=float)
+        tr, va = np.arange(4), np.array([4, 5])
+        row_weight = np.linspace(0.5, 1.5, len(y))
+        plan = FoldPlan([(tr, va)], "refit", np.isin(np.arange(len(y)), va), "time", row_weight=row_weight)
+        cfg = ModelConfig(class_weight_power=0.5, recency_weight=1.0)
+        fit, valid = _fit_weight_functions(y, "binary", cfg, plan, times)
+        poisoned_y, poisoned_time = y.copy(), times.copy()
+        poisoned_y[4:] = 0
+        poisoned_time[4:] *= 1000
+        poisoned_fit, poisoned_valid = _fit_weight_functions(poisoned_y, "binary", cfg, plan, poisoned_time)
+
+        expected = sample_weights(y[tr], "binary", cfg, times[tr], row_weight[tr])
+        np.testing.assert_allclose(fit(tr), expected)
+        np.testing.assert_array_equal(fit(tr), poisoned_fit(tr))
+        np.testing.assert_array_equal(valid(va), np.ones(len(va)))
+        np.testing.assert_array_equal(valid(va), poisoned_valid(va))
+        self.assertFalse(np.array_equal(fit(), poisoned_fit()))
+
+        standard = FoldPlan([(tr, va)], "cv", np.ones(len(y), dtype=bool), row_weight=row_weight)
+        fit_cv, valid_cv = _fit_weight_functions(y, "binary", cfg, standard)
+        original = sample_weights(y, "binary", cfg, row_weight=row_weight)
+        np.testing.assert_array_equal(fit_cv(tr), original[tr])
+        np.testing.assert_array_equal(valid_cv(va), original[va])
+
+        no_adjustment = ModelConfig()
+        fit_default, valid_default = _fit_weight_functions(y, "binary", no_adjustment, plan, times)
+        np.testing.assert_array_equal(fit_default(tr), row_weight[tr])
+        np.testing.assert_array_equal(valid_default(va), row_weight[va])
+
+
+
+class TemporalHuberTests(unittest.TestCase):
+    def test_lightgbm_huber_scale_ignores_later_targets_and_preserves_explicit_alpha(self):
+        from unittest.mock import Mock, patch
+
+        from ag_models import FoldPlan, ModelConfig, fit_lgb
+
+        x = pd.DataFrame({"time": np.arange(12, dtype=float)})
+        y = np.arange(len(x), dtype=float)
+        late = y.copy()
+        late[6:] *= 100
+        tr, va = np.arange(4), np.array([4, 5])
+        mask = np.isin(np.arange(len(y)), va)
+        spec = TaskSpec("", "", task_type="regression", metric="mae")
+        temporal = FoldPlan([(tr, va)], "refit", mask, time_col="time")
+        cv = FoldPlan([(tr, va)], "cv", mask)
+
+        def alphas(target, plan, cfg):
+            out = []
+            booster = Mock(best_iteration=1)
+            booster.current_iteration.return_value = 2
+            booster.predict.side_effect = lambda rows, **kwargs: np.zeros(len(rows))
+            booster.feature_importance.return_value = np.ones(x.shape[1])
+
+            def capture(params, *args, **kwargs):
+                out.append(params["alpha"])
+                return booster
+
+            xt = x.iloc[:2].assign(time=[12.0, 13.0])
+            with patch("lightgbm.train", side_effect=capture):
+                fit_lgb(x, target, xt, plan, spec, cfg, 1, 10)
+            return out
+
+        inferred = ModelConfig(objective_variant="huber")
+        a = alphas(y, temporal, inferred)
+        b = alphas(late, temporal, inferred)
+        self.assertEqual(a, [float(y[tr].std() * 0.5), float(y.std() * 0.5)])
+        self.assertEqual(b, [a[0], float(late.std() * 0.5)])
+        self.assertEqual(alphas(late, cv, inferred), [b[1]])
+        self.assertEqual(alphas(late, temporal, ModelConfig(objective_variant="huber", huber_alpha=2.0)),
+                         [2.0, 2.0])
+        self.assertEqual(alphas(late, temporal, ModelConfig(objective_variant="huber", lgb_params={"alpha": 3.0})),
+                         [3.0, 3.0])
+
 
 if __name__=='__main__': unittest.main()

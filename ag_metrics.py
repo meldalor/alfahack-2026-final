@@ -76,6 +76,10 @@ def decide(proba: np.ndarray, metric: str, params: dict | None = None) -> np.nda
     """Вероятности (n, K) -> индексы классов с учётом подобранных весов или порога."""
     params = params or {}
     proba = np.asarray(proba, dtype=float)
+    if metric == "qwk" and "ordinal_affine" in params:
+        scale, intercept = params["ordinal_affine"]
+        expected = proba @ np.arange(proba.shape[1], dtype=float)
+        return np.clip(np.floor(scale * expected + intercept + 0.5), 0, proba.shape[1] - 1).astype(int)
     if proba.shape[1] == 2 and "threshold" in params:
         return (proba[:, 1] >= params["threshold"]).astype(int)
     w = params.get("weights")

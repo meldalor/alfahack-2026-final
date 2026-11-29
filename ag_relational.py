@@ -66,30 +66,6 @@ def _is_time_col(name: str, series: pd.Series | None = None) -> bool:
     return float(parsed.notna().mean()) >= 0.9
 
 
-def _is_irregular_timed_table(dim: pd.DataFrame, keys: list[str]) -> bool:
-    """Detect irregular event/transaction child tables (non-periodic timestamps) so they never do exact
-    simultaneous-timestamp many-to-one joins and instead route to strictly causal (< event_time) aggregation."""
-    times = [c for c in keys if c in dim.columns and _is_time_col(c, dim[c])]
-    if len(times) != 1:
-        return False
-    tc = times[0]
-    groups = [c for c in keys if c != tc and c in dim.columns]
-    if not groups:
-        return False
-    rt = _parse_time_series(dim[tc])
-    if rt.notna().mean() < 0.9:
-        return False
-    s = dim[groups].copy()
-    s['__t__'] = rt
-    s = s.dropna(subset=['__t__']).sort_values(groups + ['__t__'])
-    diffs = s.groupby(groups, dropna=False)['__t__'].diff()
-    diffs = diffs[diffs > pd.Timedelta(0)]
-    if len(diffs) < 3:
-        return False
-    cadence = diffs.median()
-    return cadence <= pd.Timedelta(0) or float((diffs == cadence).mean()) < 0.8
-
-
 def _norm_key_series(s: pd.Series) -> pd.Series:
     """Canonical string representation for mismatched key dtypes (e.g., int 10 vs float 10.0 vs str ' 10 ')."""
     if pd.api.types.is_float_dtype(s):
@@ -146,27 +122,85 @@ def _keys(dim, common):
     return None, None, 0
 
 
-def _temporal_join(left, right, keys, marker, panels_out=None, table_name=None):
-    times = [c for c in keys if _is_time_col(c, right[c])]
+def _group_cadences(right, rt, groups):
+    """Infer interval length independently for each complete group key."""
+    work = right[groups].copy()
+    work['__ag_join_time__'] = rt
+    work = work.dropna().sort_values('__ag_join_time__')
+    grouped = work.groupby(groups, sort=False, observed=True)
+    codes = grouped.ngroup()
+    diffs = grouped['__ag_join_time__'].diff()
+    positive = diffs > pd.Timedelta(0)
+    steps, step_codes = diffs[positive], codes[positive]
+    by_group = steps.groupby(step_codes, sort=False)
+    typical = by_group.median()
+    matches = steps.eq(step_codes.map(typical)).groupby(step_codes, sort=False).mean()
+    stable = typical.loc[(by_group.size() >= 3) & (matches >= 0.8)]
+    row_steps = codes.map(stable).reindex(right.index)
+    return row_steps
+
+
+def _temporal_join(left, right, keys, marker, panels_out=None, table_name=None, time_col=None):
+    times = [time_col] if time_col is not None else [c for c in keys if _is_time_col(c, right[c])]
     if len(times) != 1:
         return None
     tc = times[0]
     groups = [c for c in keys if c != tc]
-    left, right = _align_key_dtypes(left, right, groups)
-    rt = _parse_time_series(right[tc])
-    lt = _parse_time_series(left[tc])
+    original_left = left
+    left, right = _align_key_dtypes(left, right.reset_index(drop=True), groups)
+    rt, lt = _parse_time_series(right[tc]), _parse_time_series(left[tc])
     if rt.notna().mean() < .99 or lt.notna().mean() < .9:
         return None
-    # Require a stable measurement cadence. Never carry stale observations over outages.
-    series = right[keys].copy(); series[tc] = rt
-    series = series.sort_values(tc)
-    diffs = series.groupby(groups, dropna=False)[tc].diff() if groups else series[tc].diff()
-    diffs = diffs[diffs > pd.Timedelta(0)]
-    if len(diffs) < 3:
+    if not groups:
+        diffs = rt.sort_values().diff()
+        diffs = diffs[diffs > pd.Timedelta(0)]
+        cadence = diffs.median()
+        if len(diffs) < 3 or (diffs == cadence).mean() < .8:
+            return None
+        joined = _join_completed(left, right, tc, groups, lt, rt, cadence, marker, panels_out, table_name)
+        return joined, str(cadence)
+
+    steps = _group_cadences(right, rt, groups)
+    counts = steps.value_counts()
+    if counts.empty:
         return None
-    cadence = diffs.median()
-    if cadence <= pd.Timedelta(0) or (diffs == cadence).mean() < .8:
-        return None
+    if len(counts) == 1:
+        cadence = counts.index[0]
+        known = steps.notna()
+        joined = _join_completed(left, right.loc[known], tc, groups, lt, rt.loc[known],
+                                 cadence, marker, panels_out, table_name)
+        joined[groups] = original_left[groups].reset_index(drop=True)
+        return joined, str(cadence)
+
+    group_steps = right.loc[steps.notna(), groups].copy()
+    group_steps['__ag_join_step__'] = steps.dropna()
+    group_steps = group_steps.drop_duplicates(groups)
+    lookup = left[groups].merge(group_steps, on=groups, how='left', sort=False, validate='many_to_one')
+    query_steps = lookup['__ag_join_step__']
+    blocks = []
+    # Bound the number of separate feature passes on heterogeneous telemetry.
+    cadences = counts.index[:16]
+    for cadence in cadences:
+        query = np.flatnonzero(query_steps.eq(cadence).to_numpy())
+        if not len(query):
+            continue
+        source = steps.eq(cadence)
+        name = table_name or marker.removesuffix('__matched')
+        panel_name = f'{name}__cadence_{cadence.value}'
+        part = _join_completed(left.iloc[query], right.loc[source], tc, groups, lt.iloc[query], rt.loc[source],
+                               cadence, marker, panels_out, panel_name)
+        added = part.drop(columns=left.columns)
+        added.index = query
+        blocks.append(added)
+    if blocks:
+        features = pd.concat(blocks, axis=0).reindex(np.arange(len(left)))
+    else:
+        features = right.drop(columns=keys).iloc[:0].reindex(np.arange(len(left)))
+    joined = pd.concat([original_left.reset_index(drop=True), features], axis=1)
+    return joined, ', '.join(str(c) for c in cadences)
+
+
+def _join_completed(left, right, tc, groups, lt, rt, cadence, marker, panels_out, table_name):
     key = '__ag_join_time__'; row = '__ag_join_row__'
     if key in left or row in left or key in right or row in right:
         raise ValueError('Reserved relational helper column collision')
@@ -278,7 +312,7 @@ def _temporal_join(left, right, keys, marker, panels_out=None, table_name=None):
     missing = a.loc[~valid]
     joined = pd.concat([joined, missing], ignore_index=True).sort_values(row)
     joined = joined.drop(columns=[key, row]).reset_index(drop=True)
-    return joined, cadence
+    return joined
 
 
 def _interval_join(left, dim, name, targets):
@@ -320,7 +354,7 @@ def _interval_join(left, dim, name, targets):
     if b.empty:
         return None
     m = a.dropna(subset=['__t__'] + groups).merge(b, on=groups, how='inner', sort=False)
-    m = m[(m['__t__'] >= m['__s__']) & (m['__t__'] <= m['__e__'])]
+    m = m[(m['__t__'] > m['__s__']) & (m['__t__'] <= m['__e__'])]
     if m.empty:
         return None
     out = pd.DataFrame(index=np.arange(len(left)))
@@ -770,12 +804,24 @@ def enrich(train, test, tables, skip_names=(), report=None, meta=None):
                             marker = f'{pfx}__{comb_col}__matched'
                         right[marker] = 1.0
                         before = len(combined)
-                        left_m, right_m = _align_key_dtypes(combined, right, keys)
-                        candidate = left_m.merge(right_m, on=keys, how='left', sort=False, validate='many_to_one')
-                        for k in keys:
-                            candidate[k] = combined[k].values
+                        src_time = _is_time_col(src_c, combined[comb_col])
+                        dst_time = _is_time_col(dst_c, dim[dst_c])
+                        temporal_fk = src_time and dst_time and not pfx_chain
+                        if src_time or dst_time:
+                            temporal = _temporal_join(combined, right, keys, marker,
+                                                      panels_out=panels if isinstance(meta, dict) else None,
+                                                      table_name=pfx, time_col=comb_col) if temporal_fk else None
+                            if temporal is None:
+                                applied_fks.add(sig)
+                                continue
+                            candidate, _ = temporal
+                        else:
+                            left_m, right_m = _align_key_dtypes(combined, right, keys)
+                            candidate = left_m.merge(right_m, on=keys, how='left', sort=False, validate='many_to_one')
+                            for k in keys:
+                                candidate[k] = combined[k].values
                         cov = float(candidate[marker].notna().mean())
-                        if cov > 0.0:
+                        if cov > 0.0 or temporal_fk:
                             combined = candidate
                             assert len(combined) == before
                             combined[marker] = combined[marker].fillna(0)
@@ -830,26 +876,27 @@ def enrich(train, test, tables, skip_names=(), report=None, meta=None):
                 right = dim_clean[keys + list(rename)].rename(columns=rename)
                 marker = f'{name}__matched'; right[marker] = 1.0
                 before = len(combined)
-                left_m, right_m = _align_key_dtypes(combined, right, keys)
-                candidate = left_m.merge(right_m, on=keys, how='left', sort=False, validate='many_to_one')
-                for k in keys:
-                    candidate[k] = combined[k].values
-                coverage = candidate[marker].notna().mean()
-                mode_tag = 'many-to-one'
-                if coverage < .95:
-                    p_before = len(panels)
+                has_time_key = any(_is_time_col(k, dim_clean[k]) for k in keys)
+                if has_time_key:
+                    # Availability determines the route even if joining open intervals has higher coverage.
                     temporal = _temporal_join(combined, right, keys, marker,
                                               panels_out=panels if isinstance(meta, dict) else None,
                                               table_name=name)
-                    if temporal is not None and temporal[0][marker].notna().mean() > coverage:
+                    if temporal is None:
+                        candidate = None
+                    else:
                         candidate, cadence = temporal
                         mode_tag = f'temporal-completed(shift={cadence})'
-                        log(f'join {name}: completed-interval temporal lookup (strictly <= t - {cadence})')
-                    elif len(panels) > p_before:
-                        del panels[p_before:]
-                has_time_key = any(_is_time_col(k, dim_clean[k]) for k in keys if k in dim_clean.columns)
-                irreg_child = bool(has_time_key and mode_tag == 'many-to-one' and _is_irregular_timed_table(dim, keys))
-                if candidate[marker].notna().mean() == 0 or (has_time_key and mode_tag == 'many-to-one' and coverage < 0.5) or irreg_child:
+                        log(f'join {name}: completed-interval temporal lookup (cadence: {cadence})')
+                else:
+                    left_m, right_m = _align_key_dtypes(combined, right, keys)
+                    candidate = left_m.merge(right_m, on=keys, how='left', sort=False, validate='many_to_one')
+                    for k in keys:
+                        candidate[k] = combined[k].values
+                    if not candidate[marker].notna().any():
+                        candidate = None
+                    mode_tag = 'many-to-one'
+                if candidate is None:
                     iv = _interval_join(combined, dim_clean, name, targets)
                     if iv is not None:
                         combined = pd.concat([combined, iv], axis=1)
@@ -858,7 +905,7 @@ def enrich(train, test, tables, skip_names=(), report=None, meta=None):
                         _rec(f'table {name} ({len(dim)} rows): interval join, active={cov:.3f}, +{iv.shape[1]} feats')
                         del remaining[name]; changed = True
                         continue
-                    ag = _aggregate_child(combined, dim, name, targets)
+                    ag = _aggregate_child(combined, dim_clean if has_time_key else dim, name, targets)
                     if ag is not None:
                         feats_df, akey, amode = ag
                         combined = pd.concat([combined, feats_df], axis=1)
@@ -866,7 +913,7 @@ def enrich(train, test, tables, skip_names=(), report=None, meta=None):
                         _rec(f'table {name} ({len(dim)} rows): one-to-many {amode} on {akey}, +{feats_df.shape[1]} feats')
                         del remaining[name]; changed = True
                         continue
-                    log(f'join skipped {name}: shared names but no matching key values')
+                    log(f'join skipped {name}: no safe lookup with matching key values')
                     del remaining[name]
                     continue
                 combined = candidate

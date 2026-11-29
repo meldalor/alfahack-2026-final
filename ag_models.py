@@ -49,14 +49,21 @@ def make_plan(X: pd.DataFrame, y: np.ndarray, task_type: str, time_col=None, n_f
             folds.append((tr, va))
             if len(folds) == max_time_folds:
                 break
-        if folds:
-            mask = np.zeros(n, bool)
-            for _, va in folds:
-                mask[va] = True
-            desc = f"по времени ({time_col}): валидация на последних периодах " + ", ".join(
-                f"{len(va)} строк" for _, va in folds)
-            return FoldPlan(folds=folds, mode="refit", oof_mask=mask, time_col=time_col, desc=desc)
-        log("временной сплит найден, но периодов мало — используем обычную кросс-валидацию")
+        if not folds:
+            valid = np.sort(per.dropna().to_numpy())
+            if len(uniq) < 2:
+                raise ValueError("Temporal validation needs at least two distinct timestamps")
+            cutoffs = np.searchsorted(valid, uniq[1:], side="left")
+            cut = uniq[1:][np.argmin(np.abs(cutoffs - 0.7 * len(valid)))]
+            tr = np.flatnonzero(per.to_numpy() < cut)
+            va = np.flatnonzero(per.to_numpy() >= cut)
+            folds.append((tr, va))
+        mask = np.zeros(n, bool)
+        for _, va in folds:
+            mask[va] = True
+        desc = f"по времени ({time_col}): валидация на последних периодах " + ", ".join(
+            f"{len(va)} строк" for _, va in folds)
+        return FoldPlan(folds=folds, mode="refit", oof_mask=mask, time_col=time_col, desc=desc)
     if n > 400_000:
         n_folds = 3
     if task_type != "regression":
@@ -149,6 +156,11 @@ def inverse_target(p, how):
     return p
 
 
+def _huber_scale(y, minimum, fallback):
+    scale = float(np.std(y) * 0.5)
+    return scale if np.isfinite(scale) and scale > minimum else fallback
+
+
 def sample_weights(y, task_type, cfg: ModelConfig, time_values=None, row_weight=None):
     w = np.ones(len(y), dtype=float)
     if row_weight is not None and len(row_weight) == len(y):
@@ -164,6 +176,37 @@ def sample_weights(y, task_type, cfg: ModelConfig, time_values=None, row_weight=
             rel = (t - np.nanmin(t)) / span
             w *= np.exp(cfg.recency_weight * np.nan_to_num(rel))
     return w
+
+
+def _fit_weight_functions(y, task_type, cfg, plan, time_values=None):
+    """Use fold-local weight statistics on temporal fits and evaluate them without reweighting."""
+    reweighted = (task_type != "regression" and cfg.class_weight_power) or (
+        cfg.recency_weight and time_values is not None)
+    if plan.time_col is None or not reweighted:
+        full = sample_weights(y, task_type, cfg, time_values, plan.row_weight)
+
+        def weights(rows=None):
+            return full if rows is None else full[rows]
+
+        return weights, weights
+
+    row_weight = plan.row_weight
+    if row_weight is not None:
+        row_weight = np.asarray(row_weight, dtype=float)
+        if len(row_weight) != len(y):
+            row_weight = None
+
+    def fit_weights(rows=None):
+        if rows is None:
+            return sample_weights(y, task_type, cfg, time_values, row_weight)
+        t = None if time_values is None else time_values[rows]
+        w = None if row_weight is None else row_weight[rows]
+        return sample_weights(y[rows], task_type, cfg, t, w)
+
+    def validation_weights(rows):
+        return np.ones(len(rows), dtype=float)
+
+    return fit_weights, validation_weights
 
 
 def _as_proba(p, task_type):
@@ -219,13 +262,17 @@ def _rmse_raw_log1p(preds, data):
 
 def fit_lgb(X, y, Xt, plan: FoldPlan, spec, cfg: ModelConfig, n_jobs: int, time_limit: float,
             lr: float | None = None, rounds: int = 5000, es: int = 100, seed: int = 0, predict_test: bool = True,
-            name: str = "lgb", offset_col: str | None = None) -> FitResult:
+            name: str = "lgb", offset_col: str | None = None, share_budget: bool = False) -> FitResult:
     """offset_col (регрессия): модель учит поправку к значению этой колонки (например, прошлому таргету объекта);
     где значения нет — к медиане таргета."""
     import lightgbm as lgb
 
     t0 = time.time()
     guard = _TimeGuard(time_limit)
+    end = guard.deadline
+    cv_end = end
+    if share_budget and predict_test and plan.mode == "refit" and Xt is not None:
+        cv_end -= 0.25 * time_limit
     n_classes = len(spec.classes) if spec.task_type != "regression" else 1
     params = dict(DEFAULT_LGB)
     params.update(lgb_objective(spec.task_type, spec.metric, n_classes, cfg.objective_variant))
@@ -236,11 +283,13 @@ def fit_lgb(X, y, Xt, plan: FoldPlan, spec, cfg: ModelConfig, n_jobs: int, time_
     cols = [c for c in X.columns if c not in set(cfg.drop)]
     X, Xt = _sanitize_tree_frames(X[cols], Xt[cols] if Xt is not None else None)
     yt = transform_target(y, cfg.target_transform) if spec.task_type == "regression" else y
-    if cfg.objective_variant == "huber" and "alpha" not in (cfg.lgb_params or {}):
+    auto_huber = cfg.objective_variant == "huber" and "alpha" not in (cfg.lgb_params or {})
+    fold_huber = auto_huber and plan.time_col is not None and not cfg.huber_alpha
+    if auto_huber and not fold_huber:
         # порог Huber — в шкале, в которой учится модель (после log1p он другой)
         params["alpha"] = cfg.huber_alpha or float(np.std(yt) * 0.5)
     tvals = X[plan.time_col].values if plan.time_col and plan.time_col in X.columns else None
-    w = sample_weights(y, spec.task_type, cfg, tvals, plan.row_weight)
+    fit_weights, validation_weights = _fit_weight_functions(y, spec.task_type, cfg, plan, tvals)
     feval = None
     if spec.task_type == "regression" and cfg.target_transform == "log1p" and spec.metric in ("rmse", "mse", "r2"):
         # модель учится на log1p, а метрика задачи — на исходной шкале: останавливаемся по ней, а не по RMSE
@@ -250,7 +299,7 @@ def fit_lgb(X, y, Xt, plan: FoldPlan, spec, cfg: ModelConfig, n_jobs: int, time_
 
     def stopper(env):
         if guard.stop_training():
-            raise lgb.callback.EarlyStopException(env.iteration, env.evaluation_result_list)
+            raise lgb.callback.EarlyStopException(env.iteration, env.evaluation_result_list or [])
 
     use_offset = offset_col is not None and spec.task_type == "regression" and offset_col in X.columns
     raw_off = raw_off_t = None
@@ -266,13 +315,19 @@ def fit_lgb(X, y, Xt, plan: FoldPlan, spec, cfg: ModelConfig, n_jobs: int, time_
     test = []
     iters, imps = [], []
     for k, (tr, va) in enumerate(plan.folds):
+        if share_budget:
+            now = time.time()
+            if now >= cv_end:
+                break
+            guard.deadline = now + (cv_end - now) / (len(plan.folds) - k)
         fill = float(np.median(yt[tr])) if use_offset else None
         off = offset(raw_off, fill) if use_offset else None
-        dtr = lgb.Dataset(X.iloc[tr], yt[tr], weight=w[tr], free_raw_data=True,
+        dtr = lgb.Dataset(X.iloc[tr], yt[tr], weight=fit_weights(tr), free_raw_data=True,
                           init_score=off[tr] if use_offset else None)
-        dva = lgb.Dataset(X.iloc[va], yt[va], weight=w[va], reference=dtr,
+        dva = lgb.Dataset(X.iloc[va], yt[va], weight=validation_weights(va), reference=dtr,
                           init_score=off[va] if use_offset else None)
-        m = lgb.train(params, dtr, rounds, valid_sets=[dva], feval=feval,
+        fold_params = {**params, "alpha": _huber_scale(yt[tr], 0.0, 0.9)} if fold_huber else params
+        m = lgb.train(fold_params, dtr, rounds, valid_sets=[dva], feval=feval,
                       callbacks=[lgb.early_stopping(es, verbose=False), stopper])
         bi = m.best_iteration or m.current_iteration()
         iters.append(bi)
@@ -283,15 +338,20 @@ def fit_lgb(X, y, Xt, plan: FoldPlan, spec, cfg: ModelConfig, n_jobs: int, time_
             pt = m.predict(Xt, num_iteration=bi) + (offset(raw_off_t, fill) if use_offset else 0.0)
             pt = _as_proba(pt, spec.task_type) if spec.task_type != "regression" else inverse_target(pt, cfg.target_transform)
             test.append(pt)
-        if guard.expired() and k < len(plan.folds) - 1:
+        if not share_budget and guard.expired() and k < len(plan.folds) - 1:
             log(f"{name}: время вышло на фолде {k + 1}/{len(plan.folds)}")
             break
     if predict_test and plan.mode == "refit" and Xt is not None:
-        if len(iters) == len(plan.folds) or name in ("base", "lgb_main"):
+        can_refit = len(iters) == len(plan.folds) or (not share_budget and name in ("base", "lgb_main"))
+        if can_refit and (not share_budget or time.time() < end):
             n_round = refit_rounds(iters, plan, len(X))
-            guard.deadline = max(guard.deadline, time.time() + max(45.0, 0.45 * time_limit))
+            guard.deadline = end if share_budget else max(guard.deadline, time.time() + max(45.0, 0.45 * time_limit))
             fill = float(np.median(yt)) if use_offset else None
-            m = lgb.train(params, lgb.Dataset(X, yt, weight=w, init_score=offset(raw_off, fill) if use_offset else None),
+            if fold_huber:
+                params["alpha"] = _huber_scale(yt, 0.0, 0.9)
+            dataset = lgb.Dataset(X, yt, weight=fit_weights(),
+                                  init_score=offset(raw_off, fill) if use_offset else None)
+            m = lgb.train(params, dataset,
                           n_round, callbacks=[stopper])
             if m.current_iteration() >= max(1, int(0.5 * n_round)):
                 pt = m.predict(Xt) + (offset(raw_off_t, fill) if use_offset else 0.0)
@@ -359,15 +419,13 @@ def fit_cat(X, y, Xt, plan: FoldPlan, spec, cfg: ModelConfig, cat_cols, n_jobs: 
     Xc, Xtc = conv(X), (conv(Xt) if Xt is not None else None)
     yt = transform_target(y, cfg.target_transform) if spec.task_type == "regression" else y
     tvals = X[plan.time_col].values if plan.time_col and plan.time_col in X.columns else None
-    w = sample_weights(y, spec.task_type, cfg, tvals, plan.row_weight)
+    fit_weights, validation_weights = _fit_weight_functions(y, spec.task_type, cfg, plan, tvals)
+    fold_huber = spec.task_type == "regression" and loss_override == "Huber" and plan.time_col is not None
     if spec.task_type == "regression":
         eval_m = {"mae": "MAE", "medae": "MAE", "smape": "MAE", "mape": "MAPE"}.get(spec.metric, "RMSE")
         loss = loss_override or eval_m
-        if loss == "Huber":
-            delta = float(np.std(yt) * 0.5)
-            if not np.isfinite(delta) or delta <= 1e-4:
-                delta = 1.0
-            loss = f"Huber:delta={delta:.4f}"
+        if loss == "Huber" and not fold_huber:
+            loss = f"Huber:delta={_huber_scale(yt, 1e-4, 1.0):.4f}"
         model_cls, extra = CatBoostRegressor, {"loss_function": loss, "eval_metric": eval_m}
     elif spec.task_type == "binary":
         ev = {"roc_auc": "AUC", "average_precision": "PRAUC"}.get(spec.metric, "Logloss")
@@ -387,9 +445,11 @@ def fit_cat(X, y, Xt, plan: FoldPlan, spec, cfg: ModelConfig, cat_cols, n_jobs: 
                 return False
             return not guard.stop_training()
 
-    def make(iters, use_es):
+    def make(iters, use_es, labels):
         p = dict(iterations=iters, learning_rate=lr, depth=depth, random_seed=seed, thread_count=n_jobs,
                  verbose=False, allow_writing_files=False, **extra)
+        if fold_huber:
+            p["loss_function"] = f"Huber:delta={_huber_scale(labels, 1e-4, 1.0):.4f}"
         if len(cols) > 100 and spec.task_type != "multiclass":
             p["rsm"] = 0.75
         if len(cols) > 200 or (spec.task_type == "multiclass" and n_classes >= 6):
@@ -411,9 +471,10 @@ def fit_cat(X, y, Xt, plan: FoldPlan, spec, cfg: ModelConfig, cat_cols, n_jobs: 
     for k, (tr, va) in enumerate(plan.folds):
         # первый фолд должен уложиться в свою долю времени, иначе модель целиком не успеет
         fold0["deadline"] = time.time() + 1.3 * time_limit / n_parts if (abort_if_slow and k == 0) else None
-        m = make(rounds, True)
-        m.fit(Pool(Xc.iloc[tr], yt[tr], cat_features=cats, weight=w[tr]),
-              eval_set=Pool(Xc.iloc[va], yt[va], cat_features=cats, weight=w[va]), callbacks=[Stopper()])
+        fold_y = yt[tr]
+        m = make(rounds, True, fold_y)
+        m.fit(Pool(Xc.iloc[tr], fold_y, cat_features=cats, weight=fit_weights(tr)),
+              eval_set=Pool(Xc.iloc[va], yt[va], cat_features=cats, weight=validation_weights(va)), callbacks=[Stopper()])
         if fold0["cut"]:
             log(f"{name}: первый фолд не уложился в {1.3 * time_limit / n_parts:.0f}s — модель пропущена")
             return None
@@ -430,8 +491,8 @@ def fit_cat(X, y, Xt, plan: FoldPlan, spec, cfg: ModelConfig, cat_cols, n_jobs: 
             if k < len(plan.folds) - 1:
                 return _finish(name, oof, None, plan, spec, y, iters, imps, t0, cfg, cut=guard.cut)
     if plan.mode == "refit" and Xtc is not None:
-        m = make(refit_rounds(iters, plan, len(X)), False)
-        m.fit(Pool(Xc, yt, cat_features=cats, weight=w))
+        m = make(refit_rounds(iters, plan, len(X)), False, yt)
+        m.fit(Pool(Xc, yt, cat_features=cats, weight=fit_weights()))
         test = pred(m, Xtc)
     return _finish(name, oof, test, plan, spec, y, iters, imps, t0, cfg, cut=guard.cut)
 
@@ -451,20 +512,20 @@ def fit_xgb(X, y, Xt, plan: FoldPlan, spec, cfg: ModelConfig, n_jobs: int, time_
     X, Xt = _sanitize_tree_frames(X[cols], Xt[cols] if Xt is not None else None)
     yt = transform_target(y, cfg.target_transform) if spec.task_type == "regression" else y
     tvals = X[plan.time_col].values if plan.time_col and plan.time_col in X.columns else None
-    w = sample_weights(y, spec.task_type, cfg, tvals, plan.row_weight)
+    fit_weights, validation_weights = _fit_weight_functions(y, spec.task_type, cfg, plan, tvals)
     wide = len(cols) > 100
     mc_many = spec.task_type == "multiclass" and n_classes >= 10
     params = {"tree_method": "hist", "eta": lr, "max_depth": min(depth, 5) if mc_many else depth, "subsample": 0.8,
               "colsample_bytree": 0.5 if mc_many else (0.55 if wide else 0.7), "min_child_weight": 5 if wide else 3,
               "lambda": 3.0 if wide else 1.0, "nthread": n_jobs, "seed": seed, "max_cat_to_onehot": 1,
               "max_bin": 128 if mc_many else 256}
+    fold_huber = spec.task_type == "regression" and objective_override == "pseudohuber" and plan.time_col is not None
     if spec.task_type == "regression":
         eval_m = "mae" if spec.metric in ("mae", "medae", "smape") else "rmse"
         if objective_override == "pseudohuber":
-            slope = float(np.std(yt) * 0.5)
-            if not np.isfinite(slope) or slope <= 1e-6:
-                slope = 1.0
-            params.update(objective="reg:pseudohubererror", eval_metric=eval_m, huber_slope=slope)
+            params.update(objective="reg:pseudohubererror", eval_metric=eval_m)
+            if not fold_huber:
+                params["huber_slope"] = _huber_scale(yt, 1e-6, 1.0)
         elif objective_override == "l2":
             params.update(objective="reg:squarederror", eval_metric=eval_m)
         elif spec.metric in ("mae", "medae", "smape"):
@@ -504,11 +565,15 @@ def fit_xgb(X, y, Xt, plan: FoldPlan, spec, cfg: ModelConfig, n_jobs: int, time_
     for k, (tr, va) in enumerate(plan.folds):
         fold0["deadline"] = time.time() + 1.3 * time_limit / n_parts if (abort_if_slow and k == 0) else None
         p_fold = dict(params)
+        fold_weight = fit_weights(tr)
+        if fold_huber:
+            p_fold["huber_slope"] = _huber_scale(yt[tr], 1e-6, 1.0)
         if spec.task_type == "binary":
-            p_fold["base_score"] = float(np.clip(np.average(yt[tr], weights=w[tr]), 1e-4, 1.0 - 1e-4))
+            p_fold["base_score"] = float(np.clip(np.average(yt[tr], weights=fold_weight), 1e-4, 1.0 - 1e-4))
         elif spec.task_type == "regression" and (objective_override == "pseudohuber" or spec.metric in ("mae", "medae", "smape")):
             p_fold["base_score"] = float(np.median(yt[tr]))
-        dtr, dva = dm(X.iloc[tr], yt[tr], w[tr]), dm(X.iloc[va], yt[va], w[va])
+        dtr = dm(X.iloc[tr], yt[tr], fold_weight)
+        dva = dm(X.iloc[va], yt[va], validation_weights(va))
         b = xgb.train(p_fold, dtr, rounds, evals=[(dva, "valid")], early_stopping_rounds=es, verbose_eval=False,
                       callbacks=[Stopper()])
         if fold0["cut"]:
@@ -530,11 +595,14 @@ def fit_xgb(X, y, Xt, plan: FoldPlan, spec, cfg: ModelConfig, n_jobs: int, time_
     if plan.mode == "refit" and dtest is not None:
         n_round = refit_rounds(iters, plan, len(X))
         p_refit = dict(params)
+        full_weight = fit_weights()
+        if fold_huber:
+            p_refit["huber_slope"] = _huber_scale(yt, 1e-6, 1.0)
         if spec.task_type == "binary":
-            p_refit["base_score"] = float(np.clip(np.average(yt, weights=w), 1e-4, 1.0 - 1e-4))
+            p_refit["base_score"] = float(np.clip(np.average(yt, weights=full_weight), 1e-4, 1.0 - 1e-4))
         elif spec.task_type == "regression" and (objective_override == "pseudohuber" or spec.metric in ("mae", "medae", "smape")):
             p_refit["base_score"] = float(np.median(yt))
-        b = xgb.train(p_refit, dm(X, yt, w), n_round)
+        b = xgb.train(p_refit, dm(X, yt, full_weight), n_round)
         test = pred(b, dtest, n_round)
     return _finish(name, oof, test, plan, spec, y, iters, imps, t0, cfg, cut=guard.cut)
 
@@ -589,7 +657,7 @@ def fit_et(X, y, Xt, plan: FoldPlan, spec, cfg: ModelConfig, n_jobs: int, time_l
     n_classes = len(spec.classes) if spec.task_type != "regression" else 1
     yt = transform_target(y, cfg.target_transform) if spec.task_type == "regression" else y
     tvals = X[plan.time_col].values if plan.time_col and plan.time_col in X.columns else None
-    w = sample_weights(y, spec.task_type, cfg, tvals, plan.row_weight)
+    fit_weights, _ = _fit_weight_functions(y, spec.task_type, cfg, plan, tvals)
     n_est_eff = min(n_estimators, 120) if n > 150_000 else n_estimators
     params = dict(n_estimators=n_est_eff, min_samples_leaf=3 if n < 150_000 else 15, max_features=0.5,
                   n_jobs=n_jobs, random_state=seed)
@@ -611,7 +679,7 @@ def fit_et(X, y, Xt, plan: FoldPlan, spec, cfg: ModelConfig, n_jobs: int, time_l
     oof = np.full(shape, np.nan)
     test, imps = [], []
     for k, (tr, va) in enumerate(plan.folds):
-        m = make(len(tr)).fit(A[tr], yt[tr], sample_weight=w[tr])
+        m = make(len(tr)).fit(A[tr], yt[tr], sample_weight=fit_weights(tr))
         oof[va] = pred(m, A[va])
         imps.append(pd.Series(m.feature_importances_, index=cols))
         if plan.mode == "cv" and B is not None:
@@ -620,7 +688,7 @@ def fit_et(X, y, Xt, plan: FoldPlan, spec, cfg: ModelConfig, n_jobs: int, time_l
         if k == 0 and _too_slow(t0, plan, time_limit, name):
             return None
     if plan.mode == "refit" and B is not None:
-        test = pred(make(n).fit(A, yt, sample_weight=w), B)
+        test = pred(make(n).fit(A, yt, sample_weight=fit_weights()), B)
     return _finish(name, oof, test, plan, spec, y, [n_estimators] * len(plan.folds), imps, t0, cfg)
 
 
@@ -629,12 +697,12 @@ def fit_et(X, y, Xt, plan: FoldPlan, spec, cfg: ModelConfig, n_jobs: int, time_l
 
 def fit_linear(X, y, Xt, plan: FoldPlan, spec, cfg: ModelConfig, n_jobs: int, time_limit: float,
                kind: str = "ridge", seed: int = 0, name: str | None = None,
-               top_cols: list | None = None, max_cols: int = 90) -> FitResult | None:
+               top_cols: list | None = None, max_cols: int = 90, max_fit_rows: int | None = None) -> FitResult | None:
     """Линейная/аддитивная модель (RidgeCV / LassoCV / HuberRegressor / LogisticRegression):
     быстрое и сильное дополнение к деревьям на гладких зависимостях и в ансамбле."""
     from sklearn.compose import ColumnTransformer, TransformedTargetRegressor
     from sklearn.impute import SimpleImputer
-    from sklearn.linear_model import HuberRegressor, LassoCV, LogisticRegression, RidgeCV
+    from sklearn.linear_model import HuberRegressor, LassoCV, LogisticRegression, Ridge, RidgeCV
     from sklearn.pipeline import make_pipeline
     from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
@@ -671,7 +739,7 @@ def fit_linear(X, y, Xt, plan: FoldPlan, spec, cfg: ModelConfig, n_jobs: int, ti
     n_classes = len(spec.classes) if spec.task_type != "regression" else 1
     yt = transform_target(y, cfg.target_transform) if spec.task_type == "regression" else y
     tvals = X[plan.time_col].values if plan.time_col and plan.time_col in X.columns else None
-    w = sample_weights(y, spec.task_type, cfg, tvals, plan.row_weight)
+    fit_weights, _ = _fit_weight_functions(y, spec.task_type, cfg, plan, tvals)
     dense = kind in ("huber", "lasso")
     y_lo = float(np.nanmin(y)) if spec.task_type == "regression" else None
     y_hi = float(np.nanmax(y)) if spec.task_type == "regression" else None
@@ -693,6 +761,8 @@ def fit_linear(X, y, Xt, plan: FoldPlan, spec, cfg: ModelConfig, n_jobs: int, ti
                 reg = HuberRegressor(alpha=10.0, epsilon=1.2, max_iter=500, tol=1e-3)
             elif kind == "lasso":
                 reg = LassoCV(cv=3, n_alphas=25, max_iter=500, tol=1e-3, random_state=seed, n_jobs=min(n_jobs, 4))
+            elif max_fit_rows is not None:
+                reg = Ridge(alpha=1.0, solver="lsqr", tol=1e-4, max_iter=100)
             else:
                 reg = RidgeCV(alphas=np.logspace(-1, 4, 11))
             return make_pipeline(pre, TransformedTargetRegressor(regressor=reg, transformer=StandardScaler()))
@@ -717,19 +787,129 @@ def fit_linear(X, y, Xt, plan: FoldPlan, spec, cfg: ModelConfig, n_jobs: int, ti
         p[:, clf.classes_.astype(int)] = m.predict_proba(df)
         return p
 
+    def sampled(rows, k):
+        if max_fit_rows is None or len(rows) <= max_fit_rows:
+            return rows
+        return np.sort(np.random.default_rng(seed + k).choice(rows, max_fit_rows, replace=False))
+
     shape = (n, n_classes) if spec.task_type != "regression" else (n,)
     oof = np.full(shape, np.nan)
     test = []
     for k, (tr, va) in enumerate(plan.folds):
-        m = fit_one(X_in.iloc[tr], yt[tr], w[tr])
+        idx = sampled(tr, k)
+        m = fit_one(X_in.iloc[idx], yt[idx], fit_weights(idx))
         oof[va] = pred(m, X_in.iloc[va])
         if plan.mode == "cv" and Xt_in is not None:
             test.append(pred(m, Xt_in))
         if k == 0 and _too_slow(t0, plan, time_limit, name):
             return None
     if plan.mode == "refit" and Xt_in is not None:
-        m = fit_one(X_in, yt, w)
+        if max_fit_rows is not None and n > max_fit_rows:
+            idx = sampled(np.arange(n), len(plan.folds))
+            m = fit_one(X_in.iloc[idx], yt[idx], fit_weights()[idx])
+        else:
+            m = fit_one(X_in, yt, fit_weights())
         test = pred(m, Xt_in)
+    return _finish(name, oof, test, plan, spec, y, [1] * len(plan.folds), [], t0, cfg)
+
+
+
+def _crossed_cat_columns(X):
+    """Choose recurring categorical values using only the fitting rows."""
+    from ag_features import _DERIVED_PFX, _DERIVED_SFX
+
+    cols = []
+    for c, s in X.items():
+        if str(c).startswith(_DERIVED_PFX) or str(c).endswith(_DERIVED_SFX):
+            continue
+        if pd.api.types.is_numeric_dtype(s) and not pd.api.types.is_bool_dtype(s):
+            values = s.dropna().to_numpy()
+            if not len(values) or not np.isfinite(values).all() or not (values == np.rint(values)).all():
+                continue
+        count = s.value_counts(dropna=True)
+        count = count[count > 0].to_numpy()
+        if not 2 <= len(count) <= min(25000, max(2, len(X) // 2)):
+            continue
+        repeated = count[count >= 2]
+        if repeated.sum() < 0.65 * len(X):
+            continue
+        p = repeated / repeated.sum()
+        diversity = float(np.exp(-np.sum(p * np.log(p))))
+        cols.append((diversity, c))
+    cols.sort(key=lambda item: -item[0])
+    if len(cols) < 2 or cols[0][0] < 64 or cols[1][0] < 16:
+        return []
+    return [c for _, c in cols[:10]]
+
+
+def _crossed_cat_matrix(train, predict, cols):
+    """Encode main effects and recurring pairs with training-only dictionaries."""
+    from itertools import combinations
+    from scipy.sparse import csr_matrix, hstack
+
+    train_codes, predict_codes = [], []
+    train_blocks, predict_blocks = [], []
+
+    def matrix(codes, width, scale=1.0):
+        rows = np.flatnonzero(codes >= 0)
+        return csr_matrix((np.full(len(rows), scale, np.float32), (rows, codes[rows])),
+                          shape=(len(codes), width))
+
+    for c in cols:
+        a, values = pd.factorize(train[c], sort=False)
+        b = pd.Index(values).get_indexer(predict[c])
+        train_codes.append(a)
+        predict_codes.append(b)
+        train_blocks.append(matrix(a, len(values)))
+        predict_blocks.append(matrix(b, len(values)))
+
+    pairs = []
+    for i, j in combinations(range(len(cols)), 2):
+        a, b = train_codes[i], train_codes[j]
+        width = train_blocks[j].shape[1]
+        valid = (a >= 0) & (b >= 0)
+        keys, counts = np.unique(a[valid] * width + b[valid], return_counts=True)
+        keep = counts >= 2
+        cover = counts[keep].sum() / len(train)
+        if keep.sum() >= 8 and cover >= 0.25:
+            pairs.append((cover, i, j, width, keys[keep]))
+
+    for _, i, j, width, keys in sorted(pairs, key=lambda pair: -pair[0])[:16]:
+        key_index = pd.Index(keys)
+        for codes, blocks in ((train_codes, train_blocks), (predict_codes, predict_blocks)):
+            a, b = codes[i], codes[j]
+            joint = np.where((a >= 0) & (b >= 0), a * width + b, -1)
+            blocks.append(matrix(key_index.get_indexer(joint), len(keys), scale=0.75))
+    return hstack(train_blocks, format="csr"), hstack(predict_blocks, format="csr")
+
+
+def fit_crossed_cats(X, y, Xt, plan: FoldPlan, spec, cfg: ModelConfig, n_jobs: int, time_limit: float,
+                     name: str = "crossed_cats") -> FitResult | None:
+    """Regularized main and pair effects for recurring high-cardinality identifiers."""
+    from sklearn.linear_model import LogisticRegression
+
+    if (plan.time_col is not None or plan.mode != "cv" or Xt is None or not 240 <= len(X) <= 100_000
+            or X.shape[1] > 160 or len(Xt) > 100_000 or spec.task_type != "binary"
+            or spec.metric not in ("average_precision", "roc_auc")):
+        return None
+    t0 = time.time()
+    oof = np.full((len(X), 2), np.nan)
+    test = []
+    for tr, va in plan.folds:
+        if time.time() - t0 >= time_limit:
+            return None
+        train = X.iloc[tr]
+        cols = _crossed_cat_columns(train)
+        if not cols or len(np.unique(y[tr])) != 2:
+            return None
+        predict = pd.concat([X.iloc[va][cols], Xt[cols]], ignore_index=True)
+        a, b = _crossed_cat_matrix(train, predict, cols)
+        row_weight = None if plan.row_weight is None else plan.row_weight[tr]
+        w = sample_weights(y[tr], spec.task_type, cfg, row_weight=row_weight)
+        model = LogisticRegression(C=0.8, solver="liblinear", max_iter=80, tol=1e-3)
+        out = model.fit(a, y[tr], sample_weight=w).predict_proba(b)
+        oof[va] = out[:len(va)]
+        test.append(out[len(va):])
     return _finish(name, oof, test, plan, spec, y, [1] * len(plan.folds), [], t0, cfg)
 
 
@@ -783,7 +963,7 @@ def fit_hgb(X, y, Xt, plan: FoldPlan, spec, cfg: ModelConfig, n_jobs: int, time_
         lr = max(lr, 0.08)
     yt = transform_target(y, cfg.target_transform) if spec.task_type == "regression" else y
     tvals = X[plan.time_col].values if plan.time_col and plan.time_col in X.columns else None
-    w = sample_weights(y, spec.task_type, cfg, tvals, plan.row_weight)
+    fit_weights, _ = _fit_weight_functions(y, spec.task_type, cfg, plan, tvals)
     cats_arg = cat_mask if any(cat_mask) else None
     n_parts = len(plan.folds) + (1 if plan.mode == "refit" else 0)
 
@@ -822,10 +1002,11 @@ def fit_hgb(X, y, Xt, plan: FoldPlan, spec, cfg: ModelConfig, n_jobs: int, time_
             best_it, best_sc, best_p, best_tp = 0, None, None, None
             no_imp = 0
             cur_it = 0
+            fold_weight = fit_weights(tr)
             while cur_it < max_iter:
                 cur_it = min(max_iter, cur_it + chunk)
                 m.max_iter = cur_it
-                m.fit(X_in.iloc[tr], yt[tr], sample_weight=w[tr])
+                m.fit(X_in.iloc[tr], yt[tr], sample_weight=fold_weight)
                 cand = pred(m, X_in.iloc[va])
                 sc = score(spec.metric, spec.task_type, y[va], cand)
                 if best_sc is None or better(sc, best_sc, spec.metric):
@@ -854,7 +1035,7 @@ def fit_hgb(X, y, Xt, plan: FoldPlan, spec, cfg: ModelConfig, n_jobs: int, time_
         if plan.mode == "refit" and Xt_in is not None:
             n_round = min(max_iter, refit_rounds(iters, plan, len(X)))
             m = make(n_round, warm=False)
-            m.fit(X_in, yt, sample_weight=w)
+            m.fit(X_in, yt, sample_weight=fit_weights())
             test = pred(m, Xt_in)
     return _finish(name, oof, test, plan, spec, y, iters, [], t0, cfg, cut=guard.cut)
 
@@ -1186,7 +1367,7 @@ def fit_mlp(X, y, Xt, plan: FoldPlan, spec, cfg: ModelConfig, n_jobs: int, time_
     n_classes = len(spec.classes) if spec.task_type != "regression" else 1
     yt = transform_target(y, cfg.target_transform) if spec.task_type == "regression" else y
     tvals = X[plan.time_col].values if plan.time_col and plan.time_col in X.columns else None
-    w = sample_weights(y, spec.task_type, cfg, tvals, plan.row_weight).astype(np.float32)
+    fit_weights, _ = _fit_weight_functions(y, spec.task_type, cfg, plan, tvals)
     y_lo = float(np.nanmin(y)) if spec.task_type == "regression" else None
     y_hi = float(np.nanmax(y)) if spec.task_type == "regression" else None
     if spec.task_type == "regression":
@@ -1289,7 +1470,7 @@ def fit_mlp(X, y, Xt, plan: FoldPlan, spec, cfg: ModelConfig, n_jobs: int, time_
         if spec.task_type != "regression" and len(np.unique(yt[tr])) < 2:
             return None
         tr_use = _cap_rows(tr, seed + 17 * k)
-        bundle = fit_one(X_in.iloc[tr_use], yt[tr_use], w[tr_use], seed + 17 * k)
+        bundle = fit_one(X_in.iloc[tr_use], yt[tr_use], fit_weights(tr_use).astype(np.float32, copy=False), seed + 17 * k)
         if bundle is None:
             return None
         oof[va] = pred_one(bundle, X_in.iloc[va])
@@ -1306,7 +1487,8 @@ def fit_mlp(X, y, Xt, plan: FoldPlan, spec, cfg: ModelConfig, n_jobs: int, time_
         # Свежий запас времени на refit: если последний фолд упёрся в guard.deadline, без этого b1 выйдет на 0-й эпохе!
         guard.deadline = max(guard.deadline, time.time() + max(25.0, 0.40 * time_limit))
         t_ref0 = time.time()
-        b1 = fit_one(X_in.iloc[all_idx], yt[all_idx], w[all_idx], seed + 99)
+        refit_weight = fit_weights()[all_idx].astype(np.float32, copy=False)
+        b1 = fit_one(X_in.iloc[all_idx], yt[all_idx], refit_weight, seed + 99)
         min_ref_ep = max(2, int(0.3 * float(np.median(iters)))) if iters else 2
         if b1 is None or b1[1].n_iter_ < min_ref_ep:
             test = None
@@ -1315,7 +1497,7 @@ def fit_mlp(X, y, Xt, plan: FoldPlan, spec, cfg: ModelConfig, n_jobs: int, time_
             # On temporal refit, average a second complementary 90/10 bag if plenty of time remains (covers 100% of train)
             dt_ref = time.time() - t_ref0
             if not guard.expired() and (guard.deadline - time.time()) > max(12.0, 1.5 * dt_ref):
-                b2 = fit_one(X_in.iloc[all_idx], yt[all_idx], w[all_idx], seed + 199)
+                b2 = fit_one(X_in.iloc[all_idx], yt[all_idx], refit_weight, seed + 199)
                 if b2 is not None and b2[1].n_iter_ >= min_ref_ep:
                     p2 = pred_one(b2, Xt_in)
                     test = 0.5 * (p1 + p2)

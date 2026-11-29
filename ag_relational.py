@@ -122,22 +122,36 @@ def _keys(dim, common):
     return None, None, 0
 
 
-def _group_cadences(right, rt, groups):
-    """Infer interval length independently for each complete group key."""
+def _clock_prefix(right, rt, groups):
+    """Freeze the clock from its first three observed gaps, then expose its decision."""
     work = right[groups].copy()
     work['__ag_join_time__'] = rt
     work = work.dropna().sort_values('__ag_join_time__')
-    grouped = work.groupby(groups, sort=False, observed=True)
-    codes = grouped.ngroup()
-    diffs = grouped['__ag_join_time__'].diff()
-    positive = diffs > pd.Timedelta(0)
-    steps, step_codes = diffs[positive], codes[positive]
-    by_group = steps.groupby(step_codes, sort=False)
-    typical = by_group.median()
-    matches = steps.eq(step_codes.map(typical)).groupby(step_codes, sort=False).mean()
-    stable = typical.loc[(by_group.size() >= 3) & (matches >= 0.8)]
-    row_steps = codes.map(stable).reindex(right.index)
-    return row_steps
+    if groups:
+        grouped = work.groupby(groups, sort=False, observed=True)
+        codes = grouped.ngroup()
+        gaps = grouped['__ag_join_time__'].diff()
+    else:
+        codes = pd.Series(0, index=work.index)
+        gaps = work['__ag_join_time__'].diff()
+    positive = gaps > pd.Timedelta(0)
+    steps, step_codes = gaps[positive], codes[positive]
+    first = steps.groupby(step_codes, sort=False).cumcount() < 3
+    prefix = pd.DataFrame({
+        'group': step_codes[first], 'gap': steps[first],
+        'observed': work.loc[steps[first].index, '__ag_join_time__'],
+    })
+    stats = prefix.groupby('group', sort=False).agg(
+        count=('gap', 'size'), smallest=('gap', 'min'), largest=('gap', 'max'), confirmed=('observed', 'max')
+    )
+    regular = stats['count'].eq(3) & stats['smallest'].eq(stats['largest'])
+    initial = prefix.groupby('group', sort=False)['gap'].transform('first')
+    mismatch = prefix.loc[prefix['gap'].ne(initial)].groupby('group', sort=False)['observed'].min()
+    return pd.DataFrame({
+        'cadence': codes.map(stats['smallest'].where(regular)),
+        'regular_since': codes.map(stats['confirmed'].where(regular)),
+        'irregular_since': codes.map(mismatch),
+    }).reindex(right.index)
 
 
 def _temporal_join(left, right, keys, marker, panels_out=None, table_name=None, time_col=None):
@@ -149,37 +163,33 @@ def _temporal_join(left, right, keys, marker, panels_out=None, table_name=None, 
     original_left = left
     left, right = _align_key_dtypes(left, right.reset_index(drop=True), groups)
     rt, lt = _parse_time_series(right[tc]), _parse_time_series(left[tc])
-    if rt.notna().mean() < .99 or lt.notna().mean() < .9:
+    clock = _clock_prefix(right, rt, groups)
+    steps = clock['cadence']
+    known = steps.notna()
+    cadences = clock.loc[known].groupby('cadence')['regular_since'].min().sort_values(kind='stable').index[:16]
+    if not len(cadences):
         return None
     if not groups:
-        diffs = rt.sort_values().diff()
-        diffs = diffs[diffs > pd.Timedelta(0)]
-        cadence = diffs.median()
-        if len(diffs) < 3 or (diffs == cadence).mean() < .8:
-            return None
-        joined = _join_completed(left, right, tc, groups, lt, rt, cadence, marker, panels_out, table_name)
+        cutoff = clock['regular_since'].dropna().iloc[0]
+        cadence = cadences[0]
+        joined = _join_completed(left, right, tc, groups, lt.where(lt >= cutoff), rt,
+                                 cadence, marker, panels_out, table_name)
         return joined, str(cadence)
 
-    steps = _group_cadences(right, rt, groups)
-    counts = steps.value_counts()
-    if counts.empty:
-        return None
-    if len(counts) == 1:
-        cadence = counts.index[0]
-        known = steps.notna()
+    group_steps = pd.concat([right.loc[known, groups], clock.loc[known]], axis=1).drop_duplicates(groups)
+    lookup = left[groups].merge(group_steps, on=groups, how='left', sort=False, validate='many_to_one')
+    lookup.index = lt.index
+    lt = lt.where(lt >= lookup['regular_since'])
+    if len(cadences) == 1:
+        cadence = cadences[0]
         joined = _join_completed(left, right.loc[known], tc, groups, lt, rt.loc[known],
                                  cadence, marker, panels_out, table_name)
         joined[groups] = original_left[groups].reset_index(drop=True)
         return joined, str(cadence)
 
-    group_steps = right.loc[steps.notna(), groups].copy()
-    group_steps['__ag_join_step__'] = steps.dropna()
-    group_steps = group_steps.drop_duplicates(groups)
-    lookup = left[groups].merge(group_steps, on=groups, how='left', sort=False, validate='many_to_one')
-    query_steps = lookup['__ag_join_step__']
+    query_steps = lookup['cadence']
     blocks = []
-    # Bound the number of separate feature passes on heterogeneous telemetry.
-    cadences = counts.index[:16]
+    # Cap mixed-cadence passes by first confirmation time, independent of later group sizes.
     for cadence in cadences:
         query = np.flatnonzero(query_steps.eq(cadence).to_numpy())
         if not len(query):
@@ -198,6 +208,21 @@ def _temporal_join(left, right, keys, marker, panels_out=None, table_name=None, 
         features = right.drop(columns=keys).iloc[:0].reindex(np.arange(len(left)))
     joined = pd.concat([original_left.reset_index(drop=True), features], axis=1)
     return joined, ', '.join(str(c) for c in cadences)
+
+
+def _observed_irregular_queries(left, right, keys, group):
+    """Time-key fallback only queries past events once irregularity has already been observed."""
+    times = [c for c in keys if _is_time_col(c, right[c])]
+    if len(times) != 1 or set(keys) != {group, times[0]}:
+        return np.zeros(len(left), dtype=bool)
+    tc = times[0]
+    left, right = _align_key_dtypes(left, right.reset_index(drop=True), [group])
+    rt, lt = _parse_time_series(right[tc]), _parse_time_series(left[tc])
+    clock = _clock_prefix(right, rt, [group])
+    eligible = clock['irregular_since'].notna()
+    ready = right.loc[eligible, [group]].assign(irregular_since=clock.loc[eligible, 'irregular_since'])
+    ready = ready.drop_duplicates(group).set_index(group)['irregular_since']
+    return (lt > left[group].map(ready)).to_numpy()
 
 
 def _join_completed(left, right, tc, groups, lt, rt, cadence, marker, panels_out, table_name):
@@ -908,6 +933,12 @@ def enrich(train, test, tables, skip_names=(), report=None, meta=None):
                     ag = _aggregate_child(combined, dim_clean if has_time_key else dim, name, targets)
                     if ag is not None:
                         feats_df, akey, amode = ag
+                        if has_time_key:
+                            observed = _observed_irregular_queries(combined, dim_clean, keys, akey)
+                            feats_df.loc[~observed, :] = np.nan
+                            if not observed.any():
+                                del remaining[name]
+                                continue
                         combined = pd.concat([combined, feats_df], axis=1)
                         log(f'join {name}: one-to-many ({amode}) on {akey}, features={feats_df.shape[1]}')
                         _rec(f'table {name} ({len(dim)} rows): one-to-many {amode} on {akey}, +{feats_df.shape[1]} feats')

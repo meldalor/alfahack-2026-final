@@ -979,6 +979,71 @@ def choose_qwk_ordinal(y, mask, oof, plan, weight_power=1.0, seconds=4.0):
             "meta_folds": len(comparisons)}
 
 
+def calibrate_temperature_oof(oof, test, y, mask, plan, time_limit=4.0):
+    """Fit one temperature on the other validation folds of a non-temporal CV plan."""
+    from scipy.optimize import minimize_scalar
+    from scipy.special import logsumexp
+
+    if plan.time_col is not None or plan.mode != "cv" or len(plan.folds) < 2:
+        return None
+    if oof.ndim != 2 or test.ndim != 2 or oof.shape[1] != test.shape[1] or oof.shape[1] < 2:
+        return None
+
+    rows = np.flatnonzero(mask & np.isfinite(oof).all(axis=1))
+    if len(rows) < 100 or test.size > 2_000_000 or not np.isfinite(test).all():
+        return None
+    max_rows = max(2_000, min(100_000, 2_000_000 // oof.shape[1]))
+    if len(rows) > max_rows:
+        return None
+    labels = y[rows]
+    logits = np.log(np.clip(oof[rows], 1e-15, 1.0))
+    fold_ids = np.full(len(y), -1, dtype=np.int32)
+    for index, (_, valid) in enumerate(plan.folds):
+        fold_ids[valid] = index
+    groups = fold_ids[rows]
+    if (groups < 0).any() or len(np.unique(groups)) < 2:
+        return None
+
+    deadline = time.monotonic() + time_limit
+
+    def row_loss(values, targets, log_t):
+        if time.monotonic() >= deadline:
+            raise TimeoutError
+        scaled = values * np.exp(-log_t)
+        return logsumexp(scaled, axis=1) - scaled[np.arange(len(targets)), targets]
+
+    def fit(values, targets):
+        result = minimize_scalar(
+            lambda parameter: row_loss(values, targets, parameter).mean(),
+            bounds=(-1.4, 1.4), method="bounded", options={"xatol": 1e-3, "maxiter": 40},
+        )
+        return float(result.x) if result.success and np.isfinite(result.x) else 0.0
+
+    try:
+        base = float(row_loss(logits, labels, 0.0).mean())
+        loss = np.empty(len(rows), dtype=float)
+        temperatures = np.empty(len(rows), dtype=float)
+        for group in np.unique(groups):
+            valid = groups == group
+            log_t = fit(logits[~valid], labels[~valid])
+            loss[valid] = row_loss(logits[valid], labels[valid], log_t)
+            temperatures[valid] = log_t
+        calibrated = float(loss.mean())
+        if not np.isfinite(calibrated) or calibrated >= base - 1e-5:
+            return None
+        log_t = fit(logits, labels)
+    except TimeoutError:
+        return None
+
+    calibrated_oof = oof.copy()
+    logits *= np.exp(-temperatures[:, None])
+    calibrated_oof[rows] = np.exp(logits - logsumexp(logits, axis=1, keepdims=True))
+    test_logits = np.log(np.clip(test, 1e-15, 1.0)) * np.exp(-log_t)
+    probabilities = np.exp(test_logits - logsumexp(test_logits, axis=1, keepdims=True))
+    return {"test": probabilities, "oof": calibrated_oof, "score": calibrated, "base": base,
+            "temp": float(np.exp(log_t))}
+
+
 def expected_rule(metric: str, p: np.ndarray, max_rows: int = 100_000):
     """Веса классов, при которых ожидаемая метрика на строках с вероятностями p максимальна (без меток)."""
     k = p.shape[1]

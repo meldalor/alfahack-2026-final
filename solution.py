@@ -22,7 +22,7 @@ import threading  # noqa: E402
 import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
 
-from ag_ensemble import (LabelShift, apply_zero_mape_hurdle, blend, choose_qwk_ordinal, choose_shrink_power, decide_on_test,  # noqa: E402
+from ag_ensemble import (LabelShift, apply_zero_mape_hurdle, blend, calibrate_temperature_oof, choose_qwk_ordinal, choose_shrink_power, decide_on_test,  # noqa: E402
                          finalize_classification, rank_blend, stack_blend)
 from ag_features import (_parse_dirty_numeric, causal_stream_features, cross_impute_outages, detect_time_split, entity_periods,  # noqa: E402
                          op_entity_history, prepare, raw_temporal_overlap)
@@ -226,7 +226,8 @@ class SubmissionWriter:
     def set_constant(self, train_y_raw: pd.Series, spec=None):
         spec = spec or self.spec
         if spec.task_type == "regression":
-            v = float(pd.to_numeric(train_y_raw, errors="coerce").median())
+            parsed, _ = _parse_dirty_numeric(train_y_raw)
+            v = float(parsed.median()) if parsed.notna().any() else 0.0
             self.set_values(np.full(self.n, v), spec=spec)
             return
         counts = train_y_raw.value_counts()
@@ -795,6 +796,8 @@ def final_stage(spec, prep, plan, X, Xt, y, cfg, researcher, writer, budget, wor
         save_json(work / "final.json", report)
         if spec.metric == "qwk" and spec.output_kind == "label":
             state["qwk_source"] = (oof, test_adj, report)
+        if spec.metric == "logloss" and plan.time_col is None and spec.output_kind in {"proba", "proba_multi"}:
+            state["logloss_source"] = (oof, test_adj, report)
 
     def left():
         return budget.left() - reserve
@@ -1213,6 +1216,21 @@ def final_stage(spec, prep, plan, X, Xt, y, cfg, researcher, writer, budget, wor
                                                 "info": {**info, "decision": ordinal}})
         except Exception:
             log_exc("choose_qwk_ordinal")
+    if "logloss_source" in state and HARD_LIMIT - elapsed() > 8:
+        oof, test, report = state["logloss_source"]
+        try:
+            calibrated = calibrate_temperature_oof(oof, test, y, mask, plan)
+            if calibrated is not None:
+                calibrated_score = calibrated["score"]
+                gain = calibrated["base"] - calibrated_score
+                if better(calibrated_score, state["best_val"], spec.metric):
+                    writer.write(calibrated["test"], note=f"калибровка LogLoss, OOF={calibrated_score:.5f}")
+                    info = {**report["info"], "temp_scale": round(calibrated["temp"], 4), "temp_oof_delta": gain}
+                    save_json(work / "final.json", {**report, "oof_score": calibrated_score, "info": info})
+                    np.save(work / "blend_oof.npy", calibrated["oof"])
+                    np.save(work / "blend_test.npy", calibrated["test"])
+        except Exception:
+            log_exc("calibrate_temperature_oof")
     # Zero-aware MAPE hurdle: при наличии точных нулей в таргете обнуляем прогноз там, где P(y=0) высока
     if (spec.task_type == "regression" and spec.metric == "mape" and state.get("best_oof") is not None
             and state.get("best_test") is not None and (np.abs(y) < 1e-12).mean() >= 0.01):

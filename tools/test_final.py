@@ -116,13 +116,15 @@ class FinalTests(unittest.TestCase):
         self.assertEqual(b.dim__v.iloc[0],2)
 
     def test_temporal_lookup_is_backward_bounded_and_keeps_order(self):
-        dim=pd.DataFrame({'district_id':['a']*4, 'timestamp':pd.date_range('2025-01-01',periods=4,freq='h').astype(str), 'v':[10,20,30,40]})
+        # Two earlier slots establish the clock at 01:00, leaving 00:30 genuinely unresolved.
+        dim=pd.DataFrame({'district_id':['a']*6, 'timestamp':pd.date_range('2024-12-31 22:00',periods=6,freq='h').astype(str),
+                          'v':[-20,-10,10,20,30,40]})
         # Interval [t, t+1h) completes at t+1h: at 02:15 last completed is 01:00 (20), NEVER 02:00 (30)!
         tr=pd.DataFrame({'district_id':['a','a','a'], 'timestamp':['2025-01-01 02:15:00','2025-01-01 00:30:00','2025-01-01 01:00:00'], 'y':[0,1,2]})
         te=pd.DataFrame({'district_id':['a','a','a'], 'timestamp':['2025-01-01 04:00:00','2025-01-01 03:59:00','2025-01-01 05:00:00']})
         a,b=enrich(tr,te,{'sensor':dim})
         self.assertEqual(a.sensor__v.iloc[0],20)      # 02:15 -> 01:00-02:00 completed (20)
-        self.assertTrue(pd.isna(a.sensor__v.iloc[1])) # 00:30 -> 00:00-01:00 NOT completed yet -> NaN
+        self.assertTrue(pd.isna(a.sensor__v.iloc[1])) # 00:30 -> clock is unconfirmed and current slot still open
         self.assertEqual(a.sensor__v.iloc[2],10)      # 01:00 -> 00:00-01:00 just completed (10)
         self.assertEqual(b.sensor__v.iloc[0],40)      # 04:00 -> 03:00-04:00 just completed (40)
         self.assertEqual(b.sensor__v.iloc[1],30)      # 03:59 -> 02:00-03:00 completed (30), NOT 03:00!
@@ -130,8 +132,8 @@ class FinalTests(unittest.TestCase):
         self.assertEqual(a.timestamp.tolist(),tr.timestamp.tolist())
 
     def test_temporal_lookup_does_not_cross_groups(self):
-        stamps=pd.date_range('2025-01-01',periods=4,freq='h').astype(str).tolist()
-        dim=pd.DataFrame({'district_id':['a']*4+['b']*4,'timestamp':stamps*2,'v':[1,2,3,4,101,102,103,104]})
+        stamps=pd.date_range('2024-12-31 23:00',periods=5,freq='h').astype(str).tolist()
+        dim=pd.DataFrame({'district_id':['a']*5+['b']*5,'timestamp':stamps*2,'v':[-1,1,2,3,4,99,101,102,103,104]})
         tr=pd.DataFrame({'district_id':['b','a'],'timestamp':['2025-01-01 02:10:00']*2,'y':[0,1]})
         te=pd.DataFrame({'district_id':['c'],'timestamp':['2025-01-01 02:10:00']})
         a,b=enrich(tr,te,{'sensor':dim})
@@ -140,7 +142,8 @@ class FinalTests(unittest.TestCase):
 
     def test_aligned_temporal_keys_use_only_completed_intervals(self):
         stamps = pd.date_range("2025-01-01", periods=20, freq="h")
-        dim = pd.DataFrame({"timestamp": stamps, "value": np.arange(len(stamps), dtype=float)})
+        early = pd.DatetimeIndex([stamps[0] - pd.Timedelta(hours=1)])
+        dim = pd.DataFrame({"timestamp": early.append(stamps), "value": np.arange(-1, len(stamps), dtype=float)})
         tr = pd.DataFrame({"row_id": [2, 0], "timestamp": stamps[[2, 0]], "y": [0, 1]})
         te = pd.DataFrame({"row_id": [4, 5], "timestamp": stamps[[4, 5]]})
 
@@ -156,12 +159,41 @@ class FinalTests(unittest.TestCase):
         a_poisoned, _ = enrich(tr, te, {"panel": poisoned})
         pd.testing.assert_frame_equal(a, a_poisoned)
 
+    def test_future_cadence_switch_cannot_change_previous_completion(self):
+        origin = pd.Timestamp("2025-01-01")
+        raw = pd.date_range(origin, periods=4, freq="h")
+        faster = pd.date_range(origin + pd.Timedelta(hours=4), periods=25, freq="30min")
+        left = pd.DataFrame({"group_id": [1], "timestamp": [origin + pd.Timedelta(hours=3, minutes=30)]})
+        for stacked in (raw, raw.append(faster)):
+            for grouped in (True, False):
+                right = pd.DataFrame({"group_id": 1, "timestamp": stacked, "v": np.arange(len(stacked))})
+                a = left.copy()
+                if not grouped:
+                    right = right.drop(columns="group_id")
+                    a = a.drop(columns="group_id")
+                tr = a.assign(y=0)
+                _, out = enrich(tr, a, {"panel": right})
+                self.assertEqual(out.panel__v.iloc[0], 2)
+
+    def test_unconfirmed_timing_and_observed_irregular_stream(self):
+        origin = pd.Timestamp("2025-01-01")
+        event_times = origin + pd.to_timedelta([0, 5, 13], unit="min")
+        tail = origin + pd.to_timedelta([45, 95, 105], unit="min")
+        left = pd.DataFrame({"group_id": [1, 1], "timestamp": origin + pd.to_timedelta([7, 15], unit="min")})
+        for mode in (event_times, event_times.append(tail)):
+            dim = pd.DataFrame({"group_id": 1, "timestamp": mode, "v": np.arange(len(mode))})
+            tr = left.assign(y=[0, 0])
+            _, te = enrich(tr, left, {"events": dim})
+            self.assertTrue(pd.isna(te.events__hist_count.iloc[0]))
+            self.assertEqual(te.events__hist_count.iloc[1], 3)
+
     def test_temporal_lookup_separates_mixed_cadences_and_unknown_groups(self):
         fast = pd.date_range("2025-01-01", periods=54, freq="30min")
         slow = pd.date_range("2025-01-01", periods=6, freq="h")
+        early = pd.DatetimeIndex([slow[0] - pd.Timedelta(hours=1)])
         dim = pd.concat([
             pd.DataFrame({"group_id": "fast", "timestamp": fast, "v": np.arange(len(fast)) + 100}),
-            pd.DataFrame({"group_id": "slow", "timestamp": slow, "v": np.arange(len(slow))}),
+            pd.DataFrame({"group_id": "slow", "timestamp": early.append(slow), "v": np.arange(-1, len(slow))}),
             pd.DataFrame({"group_id": "unknown", "timestamp": slow[:2], "v": [900, 999]}),
         ])
         tr = pd.DataFrame({"group_id": ["slow", "fast", "unknown"],
@@ -180,7 +212,8 @@ class FinalTests(unittest.TestCase):
 
     def test_time_alias_fk_only_joins_completed_intervals(self):
         stamps = pd.date_range("2025-01-01", periods=6, freq="h")
-        dim = pd.DataFrame({"recorded_at": stamps, "v": np.arange(len(stamps))})
+        early = pd.DatetimeIndex([stamps[0] - pd.Timedelta(hours=1)])
+        dim = pd.DataFrame({"recorded_at": early.append(stamps), "v": np.arange(-1, len(stamps))})
         tr = pd.DataFrame({"event_time": stamps[[0, 2]], "y": [0, 1]})
         te = pd.DataFrame({"event_time": stamps[[3, 4]]})
         meta = {"foreign_keys": [{"src_table": "train", "src_col": "event_time",
@@ -193,12 +226,13 @@ class FinalTests(unittest.TestCase):
 
     def test_irregular_exact_event_keys_use_strict_event_history(self):
         stamps = pd.Timestamp("2025-01-01") + pd.to_timedelta([0, 5, 13, 20, 55], unit="min")
-        dim = pd.DataFrame({"user_id": "u", "timestamp": stamps, "amount": [10, 20, 30, 40, 999]})
+        early = stamps[0] + pd.to_timedelta([-20, -7], unit="min")
+        dim = pd.DataFrame({"user_id": "u", "timestamp": early.append(stamps), "amount": [3, 5, 10, 20, 30, 40, 999]})
         tr = pd.DataFrame({"user_id": "u", "timestamp": stamps[[1, 2]], "y": [0, 1]})
         te = pd.DataFrame({"user_id": ["u"], "timestamp": stamps[[4]]})
 
         a, b = enrich(tr, te, {"activity": dim})
-        self.assertEqual(a.activity__hist_count.tolist(), [1, 2])
+        self.assertEqual(a.activity__hist_count.tolist(), [3, 4])
         self.assertEqual(a.activity__amount__hist_last.tolist(), [10, 20])
         self.assertEqual(b.activity__amount__hist_last.tolist(), [40])
         self.assertNotIn("activity__amount", b.columns)
@@ -206,7 +240,10 @@ class FinalTests(unittest.TestCase):
     def test_duplicate_composite_keys_are_removed(self):
         stamps=pd.date_range('2025-01-01',periods=60,freq='h').astype(str).tolist()
         dim=pd.DataFrame({'district_id':['a']*60+['b']*60,'timestamp':stamps*2,'v':list(range(120))})
-        dim=pd.concat([dim,pd.DataFrame({'district_id':['a'],'timestamp':[stamps[0]],'v':[999]})],ignore_index=True)
+        early=pd.date_range('2024-12-31 20:00',periods=4,freq='h').astype(str).tolist()
+        prehistory=pd.DataFrame({'district_id':['a']*4+['b']*4,'timestamp':early*2,'v':np.arange(-8,0)})
+        dim=pd.concat([dim,prehistory,pd.DataFrame({'district_id':['a'],'timestamp':[stamps[0]],'v':[999]})],
+                      ignore_index=True)
         tr=pd.DataFrame({'district_id':['a','b'],'timestamp':[stamps[1]]*2,'y':[0,1]})
         te=pd.DataFrame({'district_id':['a'],'timestamp':[stamps[2]]})
         a,b=enrich(tr,te,{'sensor':dim})
@@ -484,7 +521,7 @@ class FinalTests(unittest.TestCase):
                           'timestamp':['2025-01-02 00:00:00','2025-01-04 00:00:00'],'y':[0,1]})
         te2=pd.DataFrame({'event_id':[3],'user_id':['u1'],'timestamp':['2025-01-05 00:00:00']})
         tx=pd.DataFrame({'user_id':['u1','u1','u1'],
-                         'timestamp':['2025-01-01 00:00:00','2025-01-03 00:00:00','2025-01-06 00:00:00'],
+                         'tx_time':['2025-01-01 00:00:00','2025-01-03 00:00:00','2025-01-06 00:00:00'],
                          'amt':[10.,50.,999.]})
         a2,b2=enrich(tr2,te2,{'tx':tx})
         self.assertEqual(a2.tx__hist_count.tolist(),[1.,2.])
@@ -520,8 +557,8 @@ class FinalTests(unittest.TestCase):
         tr=pd.DataFrame({'event_id':[1,2],'user_id':[10,20],'created_at':['2025-01-01 02:30:00','2025-01-01 03:30:00'],'y':[0,1]})
         te=pd.DataFrame({'event_id':[3],'user_id':[10],'created_at':['2025-01-01 04:30:00']})
         users=pd.DataFrame({'user_id':[' 10 ','20'],'tier':['gold','silver']})
-        stamps=pd.date_range('2025-01-01',periods=4,freq='h').astype(str).tolist()
-        sensor=pd.DataFrame({'user_id':['10']*4,'created_at':stamps,'val':[1.,2.,3.,4.]})
+        stamps=pd.date_range('2024-12-31 23:00',periods=5,freq='h').astype(str).tolist()
+        sensor=pd.DataFrame({'user_id':['10']*5,'created_at':stamps,'val':[0.,1.,2.,3.,4.]})
         a,b=enrich(tr,te,{'users':users,'sensor':sensor})
         self.assertEqual(a.users__tier.tolist(),['gold','silver'])
         self.assertEqual(a.sensor__val.iloc[0],2.)  # 02:30 -> completed 01:00-02:00 (2.0), NOT 02:00 (3.0)
@@ -581,7 +618,7 @@ class FinalTests(unittest.TestCase):
                          'timestamp':['2025-01-02 00:00:00','2025-01-05 00:00:00'],'y':[0,1]})
         te=pd.DataFrame({'event_id':[3],'user_id':['u1'],'timestamp':['2025-01-06 00:00:00']})
         tx=pd.DataFrame({'user_id':['u1','u1','u1'],
-                         'timestamp':['2025-01-01 00:00:00','2025-01-03 00:00:00','2025-01-10 00:00:00'],
+                         'tx_time':['2025-01-01 00:00:00','2025-01-03 00:00:00','2025-01-10 00:00:00'],
                          'amt':[10.,50.,999.]})
         rep=[]
         a,b=enrich(tr,te,{'tx':tx},report=rep)
@@ -2125,6 +2162,50 @@ class TemporalHuberTests(unittest.TestCase):
                          [2.0, 2.0])
         self.assertEqual(alphas(late, temporal, ModelConfig(objective_variant="huber", lgb_params={"alpha": 3.0})),
                          [3.0, 3.0])
+
+
+class ReleaseIntegrationTests(unittest.TestCase):
+    def test_dirty_numeric_fallback_writes_parsed_median(self):
+        from solution import SubmissionWriter
+
+        spec = TaskSpec("", "", id_col="row_id", target="target", task_type="regression",
+                        metric="mae", output_kind="value", sub_columns=["row_id", "target"])
+        test = pd.DataFrame({"row_id": [11, 12]})
+        sample = pd.DataFrame({"row_id": [12, 11], "target": 0.0})
+        y = pd.Series(["12,5", "N/A", "15,0%", "17,5"], dtype="string")
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "submission.csv"
+            writer = SubmissionWriter(path, spec, test, sample)
+            writer.set_constant(y)
+            writer.flush()
+            result = pd.read_csv(path)
+        self.assertEqual(result["row_id"].tolist(), [12, 11])
+        self.assertEqual(result["target"].tolist(), [15.0, 15.0])
+
+    def test_temperature_calibrates_heldout_cv_and_leaves_temporal_unchanged(self):
+        from dataclasses import replace
+
+        from ag_ensemble import calibrate_temperature_oof
+        from ag_metrics import proba_score
+
+        rng = np.random.default_rng(7)
+        logits = rng.normal(0, 1.2, (600, 4))
+        weights = np.exp(logits)
+        probabilities = weights / weights.sum(axis=1, keepdims=True)
+        y = np.array([rng.choice(4, p=row) for row in probabilities])
+        overconfident = probabilities ** 2.8
+        overconfident /= overconfident.sum(axis=1, keepdims=True)
+        plan = make_plan(pd.DataFrame({"x": np.arange(len(y))}), y, "multiclass", n_folds=3)
+        mask = plan.oof_mask
+        calibrated = calibrate_temperature_oof(overconfident, overconfident[:50], y, mask, plan)
+        self.assertIsNotNone(calibrated)
+        self.assertGreater(calibrated["temp"], 1.8)
+        self.assertLess(calibrated["score"], proba_score("logloss", y, overconfident) - 0.1)
+        np.testing.assert_allclose(calibrated["test"].sum(axis=1), 1.0)
+        self.assertAlmostEqual(calibrated["score"], proba_score("logloss", y, calibrated["oof"]), places=10)
+        self.assertIsNone(calibrate_temperature_oof(overconfident, overconfident[:50], y, mask, plan, time_limit=0))
+        temporal = replace(plan, time_col="x", mode="refit")
+        self.assertIsNone(calibrate_temperature_oof(overconfident, overconfident[:50], y, mask, temporal))
 
 
 if __name__=='__main__': unittest.main()

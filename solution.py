@@ -24,8 +24,8 @@ import pandas as pd  # noqa: E402
 
 from ag_ensemble import (LabelShift, apply_zero_mape_hurdle, blend, choose_qwk_ordinal, choose_shrink_power, decide_on_test,  # noqa: E402
                          finalize_classification, rank_blend, stack_blend)
-from ag_features import (causal_stream_features, cross_impute_outages, detect_time_split, entity_periods,  # noqa: E402
-                         op_entity_history, prepare)
+from ag_features import (_parse_dirty_numeric, causal_stream_features, cross_impute_outages, detect_time_split, entity_periods,  # noqa: E402
+                         op_entity_history, prepare, raw_temporal_overlap)
 from ag_llm import LLM  # noqa: E402
 from ag_metrics import PROBA_METRICS, RANK_METRICS, TUNABLE, better, decide, direction, oof_score, score  # noqa: E402
 from ag_models import (FitResult, ModelConfig, adversarial_scores, fit_cat, fit_crossed_cats,  # noqa: E402
@@ -36,6 +36,42 @@ from ag_utils import Budget, atomic_write_text, elapsed, log, log_exc, pick_thre
 
 TIME_BUDGET = float(os.environ.get("AGENT_TIME_BUDGET", 1.80 * 3600))  # плановое время работы
 HARD_LIMIT = float(os.environ.get("AGENT_HARD_LIMIT", 1.95 * 3600))  # аварийная остановка до лимита платформы
+
+
+def _strict_prefix_prior(train_time, test_time, y, spec, raw=False):
+    train = np.asarray(train_time, dtype=float)
+    test = np.asarray(test_time, dtype=float)
+    timed = np.isfinite(train)
+    last = train[timed].max() if timed.any() else -np.inf
+    rows = np.flatnonzero(~np.isfinite(test) | (test <= last))
+    if not len(rows):
+        return rows, None
+    if raw:
+        if spec.task_type == "regression":
+            y = _parse_dirty_numeric(y)[0].to_numpy()
+        else:
+            codes = y.map({c: i for i, c in enumerate(spec.classes)})
+            if (y.notna() & codes.isna()).any():
+                codes = codes.fillna(y.astype(str).map({str(c): i for i, c in enumerate(spec.classes)}))
+            y = codes.to_numpy(dtype=float, na_value=np.nan)
+    y = np.asarray(y)
+    train_rows = np.flatnonzero(timed & np.isfinite(y))
+    order = train_rows[np.argsort(train[train_rows], kind="stable")]
+    cutoffs = np.searchsorted(train[order], test[rows], side="left")
+    cutoffs[~np.isfinite(test[rows])] = 0
+    if spec.task_type == "regression":
+        medians = pd.Series(y[order[:cutoffs.max()]]).expanding().median().to_numpy()
+        prior = np.r_[0.0, medians][cutoffs]
+        return rows, np.nan_to_num(prior, nan=0.0)
+    n_classes = len(spec.classes)
+    counts = np.zeros((len(rows), n_classes), dtype=float)
+    codes = y[order].astype(int)
+    by_class = np.argsort(codes, kind="stable")
+    class_edges = np.searchsorted(codes[by_class], np.arange(n_classes + 1))
+    for c, (lo, hi) in enumerate(zip(class_edges, class_edges[1:])):
+        counts[:, c] = np.searchsorted(by_class[lo:hi], cutoffs, side="left")
+    divisor = np.where(cutoffs > 0, cutoffs, 1)[:, None]
+    return rows, np.where(cutoffs[:, None] > 0, counts / divisor, 1.0 / n_classes)
 
 
 class SubmissionWriter:
@@ -77,6 +113,7 @@ class SubmissionWriter:
             self.output_order = order
             self.ids = sample[self.id_name].values[np.argsort(order)]
         self.values = {}
+        self._temporal_priors = {}
         self.versions = 0
 
     def out_col(self, spec) -> str:
@@ -84,14 +121,72 @@ class SubmissionWriter:
         others = [c for c in self.cols if c != self.id_name]
         return spec.target if spec.target in self.cols or not others else others[0]
 
+    def _classification_columns(self, proba, spec, decision=None, fitted_rows=None):
+        if spec.output_kind == "proba":
+            return {self.out_col(spec): proba[:, 1]}
+        if spec.output_kind == "proba_multi":
+            values = {}
+            for i, c in enumerate(spec.classes):
+                cs = (str(int(round(float(c))))
+                      if isinstance(c, (float, np.floating)) and np.isfinite(c) and float(c).is_integer()
+                      else str(c).strip().lower())
+                for col in self.cols:
+                    if col == self.id_name or col in values:
+                        continue
+                    name = str(col).strip().lower()
+                    if name == cs or any(name.startswith(pfx) and name[len(pfx):] == cs
+                                         for pfx in ("class_", "prob_", "proba_", "pred_", "p_", "target_", "label_")):
+                        values[col] = proba[:, i]
+            return values
+        if fitted_rows is None:
+            idx = decide(proba, spec.metric, decision)
+        else:
+            idx = np.zeros(len(proba), dtype=int)
+            idx[fitted_rows] = decide(proba[fitted_rows], spec.metric, decision)
+        labels = np.asarray(spec.classes, dtype=object)[idx]
+        if all(isinstance(c, (float, np.floating)) and float(c).is_integer() for c in spec.classes):
+            labels = labels.astype(float).astype(np.int64)
+        return {self.out_col(spec): labels}
+
+    def protect_temporal_rows(self, train_time, test_time, y, spec, raw=False):
+        rows, prior = _strict_prefix_prior(train_time, test_time, y, spec, raw=raw)
+        if not len(rows):
+            return False
+        values = ({self.out_col(spec): prior} if spec.task_type == "regression"
+                  else self._classification_columns(prior, spec))
+        old_rows, old_values = self._temporal_priors.get(spec.target, (None, None))
+        if old_rows is not None:
+            new = ~np.isin(rows, old_rows)
+            if not new.any():
+                return False
+            rows = np.r_[old_rows, rows[new]]
+            values = {col: np.r_[old_values[col], vals[new]] for col, vals in values.items()}
+        self._temporal_priors[spec.target] = (rows, values)
+        for col, vals in values.items():
+            if col in self.values:
+                column = self.values[col].copy()
+                column[rows] = vals
+                self.values[col] = column
+        return True
+
     def set_values(self, test_pred: np.ndarray, decision: dict | None = None, train_y=None, spec=None):
         spec = spec or self.spec
+        rows, prior = self._temporal_priors.get(spec.target, (None, None))
+        fitted_rows = None
+        if rows is not None:
+            fitted_rows = np.ones(self.n, dtype=bool)
+            fitted_rows[rows] = False
         if spec.task_type == "regression":
             p = np.asarray(test_pred, dtype=float).reshape(-1)
-            fill = float(np.nanmedian(p)) if np.isfinite(p).any() else 0.0
+            fitted = p if fitted_rows is None else p[fitted_rows]
+            fill = float(np.nanmedian(fitted)) if np.isfinite(fitted).any() else 0.0
             p = np.where(np.isfinite(p), p, fill)
             if train_y is not None and len(train_y):
-                p = np.clip(p, float(np.min(train_y)), float(np.max(train_y)))
+                lo, hi = float(np.min(train_y)), float(np.max(train_y))
+                if fitted_rows is None:
+                    p = np.clip(p, lo, hi)
+                else:
+                    p[fitted_rows] = np.clip(p[fitted_rows], lo, hi)
             values = {self.out_col(spec): p}
         else:
             proba = np.asarray(test_pred, dtype=float)
@@ -99,29 +194,14 @@ class SubmissionWriter:
             proba = np.clip(proba, 0.0, 1.0)
             rs = proba.sum(axis=1, keepdims=True)
             proba = np.where(rs > 0, proba / np.where(rs > 0, rs, 1.0), 1.0 / proba.shape[1])
-            if spec.output_kind == "proba":
-                values = {self.out_col(spec): proba[:, 1]}
-            elif spec.output_kind == "proba_multi":
-                values = {}
-                for i, c in enumerate(spec.classes):
-                    cs = (str(int(round(float(c))))
-                          if isinstance(c, (float, np.floating)) and np.isfinite(c) and float(c).is_integer()
-                          else str(c).strip().lower())
-                    for col in self.cols:
-                        if col == self.id_name or col in values:
-                            continue
-                        s = str(col).strip().lower()
-                        if s == cs or any(s.startswith(pfx) and s[len(pfx):] == cs
-                                          for pfx in ("class_", "prob_", "proba_", "pred_", "p_", "target_", "label_")):
-                            values[col] = proba[:, i]
-            else:
-                idx = decide(proba, spec.metric, decision)
-                labels = np.asarray(spec.classes, dtype=object)[idx]
-                if all(isinstance(c, (float, np.floating)) and float(c).is_integer() for c in spec.classes):
-                    labels = labels.astype(float).astype(np.int64)  # 1.0 -> 1, как в исходных метках
-                values = {self.out_col(spec): labels}
+            values = self._classification_columns(proba, spec, decision, fitted_rows)
         if any(len(v) != self.n for v in values.values()):
             raise ValueError("submission: неверная длина прогноза")
+        if rows is not None:
+            for col, v in prior.items():
+                column = values[col].copy()
+                column[rows] = v
+                values[col] = column
         self.values.update(values)
 
     def flush(self, note: str = ""):
@@ -162,6 +242,10 @@ class _TargetWriter:
 
     def __init__(self, writer: SubmissionWriter, spec):
         self.writer, self.spec = writer, spec
+
+    def protect_temporal_rows(self, train_time, test_time, y):
+        if self.writer.protect_temporal_rows(train_time, test_time, y, self.spec):
+            self.writer.flush("страховочный прогноз для перекрывающихся времён")
 
     def write(self, test_pred, decision=None, train_y=None, note: str = ""):
         prefix = f"[{self.spec.target}] " if self.writer.spec.extra_targets else ""
@@ -284,11 +368,18 @@ def run(task_path: Path):
     if db_notes:
         spec.notes = list(db_notes[:12]) + list(spec.notes)
     log("спецификация:", short(spec.public(), 1200))
+    startup_times = None
+    try:
+        startup_times = raw_temporal_overlap(train, test, exclude={spec.id_col, spec.target, *spec.extra_targets})
+    except Exception:
+        log_exc("raw_temporal_overlap")
     try:
         # первый страховочный ответ ещё до обращения к LLM
         early = SubmissionWriter(out_path, spec, test, sample)
         for t in [spec.target] + list(spec.extra_targets):
             sp0 = spec if t == spec.target else build_spec(task_path, train, test, sample, dic, files, force_target=t)
+            if startup_times is not None:
+                early.protect_temporal_rows(*startup_times, train[t], sp0, raw=True)
             early.set_constant(train[t].dropna(), sp0)
         early.flush("запасной")
         writer_ref["fallback"] = lambda: early.flush("запасной")
@@ -312,6 +403,8 @@ def run(task_path: Path):
     # страховочный ответ по всем таргетам сразу
     writer = SubmissionWriter(out_path, spec, test, sample)
     for sp in specs:
+        if startup_times is not None:
+            writer.protect_temporal_rows(*startup_times, train[sp.target], sp, raw=True)
         writer.set_constant(train[sp.target].dropna(), sp)
     writer_ref["fallback"] = lambda: writer.flush("запасной")
     writer.flush("запасной: медиана / априорные частоты")
@@ -355,6 +448,8 @@ def solve_target(spec, train, test, llm, hints, budget, writer, work, rel_meta=N
     if time_col:
         log(f"обнаружен временной сплит по {time_col}: тест целиком позже обучения")
     plan = make_plan(prep.X, y, spec.task_type, time_col=time_col)
+    if plan.time_col:
+        writer.protect_temporal_rows(prep.X[plan.time_col], prep.Xt[plan.time_col], y)
     log("валидация:", plan.desc)
 
     # 2б. строго каузальный expanding-window 1-step-ahead nowcaster для регулярных панелей
@@ -392,11 +487,12 @@ def solve_target(spec, train, test, llm, hints, budget, writer, work, rel_meta=N
             log_exc("build_nowcast_features")
     raw_hints = hints.get("raw", {}) if isinstance(hints.get("raw"), dict) else {}
     shift = {"adv": None, "auc": None, "top": [], "label": None}
-    try:
-        shift["adv"], shift["auc"], shift["top"] = adversarial_scores(prep.X, prep.Xt, N_JOBS)
-        log(f"adversarial validation: AUC train/test = {shift['auc']:.3f}, сильнее всего различаются {shift['top']}")
-    except Exception:
-        log_exc("adversarial_scores")
+    if not plan.time_col:
+        try:
+            shift["adv"], shift["auc"], shift["top"] = adversarial_scores(prep.X, prep.Xt, N_JOBS)
+            log(f"adversarial validation: AUC train/test = {shift['auc']:.3f}, сильнее всего различаются {shift['top']}")
+        except Exception:
+            log_exc("adversarial_scores")
 
     # 3. AutoResearch
     researcher = Researcher(spec, prep, plan, llm, budget, N_JOBS, work, llm_hints=raw_hints)
@@ -501,9 +597,9 @@ def label_shift(spec, prep, y, mask, oof, test, adv_auc=None, time_col=None):
     train (новые значения категорий, другой диапазон признаков): прогноз там — экстраполяция, и EM принимает его
     смещение за сдвиг долей. На diamonds (огранка, тест — другие цвета) EM оценила долю Ideal в 5% при 37%, и
     macro F1 с поправкой 0.58 против 0.78 без неё; на UNSW-NB15 (AUC 0.89) поправка нужна (+2 к S_cls)."""
-    if spec.metric in PROBA_METRICS or spec.metric not in TUNABLE or len(prep.X) != len(y):
+    if time_col or spec.metric in PROBA_METRICS or spec.metric not in TUNABLE or len(prep.X) != len(y):
         return None
-    if adv_auc is not None and adv_auc >= 0.98 and not time_col:
+    if adv_auc is not None and adv_auc >= 0.98:
         log(f"сдвиг долей классов не оценивается: train и тест почти не пересекаются (adversarial AUC {adv_auc:.3f})")
         return None
     try:

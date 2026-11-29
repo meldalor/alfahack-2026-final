@@ -95,17 +95,7 @@ def _is_datetime_series(s: pd.Series) -> bool:
     return sample.map(lambda v: bool(DATE_RE.match(v))).mean() > 0.9
 
 
-def _codes_seen(name: str, a: pd.Series, b: pd.Series) -> bool:
-    """Код-категория осмысленна, только если значения теста в основном есть в train. Иначе это порядковая колонка
-    (год, номер периода): новые «категории» бесполезны и прячут временной сплит."""
-    b = b.dropna()
-    if len(b) and float(b.isin(set(a.dropna().unique())).mean()) < 0.5:
-        log(f"{name}: значений теста нет в train — колонка остаётся числовой, а не категорией")
-        return False
-    return True
-
-
-def _expand_datetime(name: str, a: pd.Series, b: pd.Series):
+def _parse_datetime_pair(a: pd.Series, b: pd.Series):
     import warnings
 
     with warnings.catch_warnings():
@@ -121,6 +111,11 @@ def _expand_datetime(name: str, a: pd.Series, b: pd.Series):
             if pa.notna().mean() < 0.5 and a.notna().any():
                 pa = pd.to_datetime(a, errors="coerce", format="mixed", utc=True, dayfirst=dayfirst)
                 pb = pd.to_datetime(b, errors="coerce", format="mixed", utc=True, dayfirst=dayfirst)
+    return pa, pb
+
+
+def _expand_datetime(name: str, a: pd.Series, b: pd.Series):
+    pa, pb = _parse_datetime_pair(a, b)
     both = pd.concat([pa, pb], ignore_index=True)
     out = pd.DataFrame(index=both.index)
     out[f"{name}__year"] = both.dt.year
@@ -128,14 +123,11 @@ def _expand_datetime(name: str, a: pd.Series, b: pd.Series):
     out[f"{name}__day"] = both.dt.day
     out[f"{name}__dow"] = both.dt.dayofweek
     out[f"{name}__doy"] = both.dt.dayofyear
-    if (both.dt.hour.fillna(0) != 0).mean() > 0.05:
+    if (pa.dt.hour.fillna(0) != 0).mean() > 0.05:
         out[f"{name}__hour"] = both.dt.hour
-    if (both.dt.minute.fillna(0) != 0).mean() > 0.05:
+    if (pa.dt.minute.fillna(0) != 0).mean() > 0.05:
         out[f"{name}__minute"] = both.dt.minute
-    # Origin strictly from train min timestamp: keeps float32 second-level precision and zero test dependence.
     origin = pa.min()
-    if pd.isna(origin):
-        origin = pb.min()
     if pd.isna(origin):
         origin = pd.Timestamp("1970-01-01", tz="UTC")
     out[f"{name}__ord"] = (both - origin).dt.total_seconds() / 86400.0
@@ -478,7 +470,7 @@ def prepare(train: pd.DataFrame, test: pd.DataFrame, spec) -> Prepared:
                     continue
                 nu_a = a.nunique(dropna=True)
                 is_bin01 = nu_a <= 2 and set(np.round(a.dropna().astype(float).unique(), 6)) <= {0.0, 1.0}
-                if name in cat_hint and not is_bin01 and nu_a <= 1000 and _codes_seen(name, a, b):
+                if name in cat_hint and not is_bin01 and nu_a <= 1000:
                     cat_cols.append(name)
 
                     def fmt(s):
@@ -492,7 +484,7 @@ def prepare(train: pd.DataFrame, test: pd.DataFrame, spec) -> Prepared:
                 continue
             sa, sb = a.astype("string"), b.astype("string")
             na, nn = _parse_dirty_numeric(sa)
-            if nn > 0 and na.notna().sum() >= 0.95 * nn and (name not in cat_hint or not _codes_seen(name, sa, sb)):
+            if nn > 0 and na.notna().sum() >= 0.95 * nn and name not in cat_hint:
                 nb, _ = _parse_dirty_numeric(sb)
                 X_parts.append(_clean_float32(na).rename(name).to_frame())
                 T_parts.append(_clean_float32(nb).rename(name).to_frame())
@@ -685,7 +677,8 @@ def prepare(train: pd.DataFrame, test: pd.DataFrame, spec) -> Prepared:
             Xt = pd.concat([Xt, pd.DataFrame(eq_te_dict, index=Xt.index)], axis=1)
 
     # Zero-GNN OOF спектральные графовые эмбеддинги (строго на non-temporal сплитах: нулевая временная утечка/сдвиг)
-    if detect_time_split(X, Xt, cat_cols) is None:
+    chronological = detect_time_split(X, Xt, cat_cols) is not None
+    if not chronological:
         X, Xt = _add_spectral_graph_features(X, Xt, cat_cols)
 
     # категориальные: частоты/ранги высокой кардинальности строго по train (без утечки частот из test)
@@ -703,9 +696,11 @@ def prepare(train: pd.DataFrame, test: pd.DataFrame, spec) -> Prepared:
             freq_tr[c + "__freq"] = (sa.map(vc_tr).fillna(0.0) / tr_n).astype("float32").values
             freq_te[c + "__freq"] = (sb.map(vc_tr).fillna(0.0) / tr_n).astype("float32").values
         else:
-            seen = set(vc_tr.index)
-            extra_te = [v for v in sb.dropna().unique() if v not in seen]
-            cats = pd.CategoricalDtype(categories=list(vc_tr.index) + extra_te)
+            categories = list(vc_tr.index)
+            if not chronological:
+                seen = set(categories)
+                categories.extend(v for v in sb.dropna().unique() if v not in seen)
+            cats = pd.CategoricalDtype(categories=categories)
             X[c] = pd.Categorical(sa.astype(object), dtype=cats)
             Xt[c] = pd.Categorical(sb.astype(object), dtype=cats)
             final_cats.append(c)
@@ -772,12 +767,56 @@ def detect_time_split(X: pd.DataFrame, Xt: pd.DataFrame, cat_cols):
     return best
 
 
+def raw_temporal_overlap(train: pd.DataFrame, test: pd.DataFrame, exclude=()):
+    """Identify overlaps on clearly named raw clocks before the first submission."""
+    excluded = set(exclude)
+    clock_names = {"timestamp", "datetime", "event_time", "created_at", "recorded_at", "time", "date", "ts", "dt"}
+    candidates = [
+        c for c in train if c in test and c not in excluded and
+        (str(c).lower() in clock_names or str(c).lower().endswith(("_timestamp", "_datetime", "_time", "_epoch")))
+    ]
+    candidates.sort(key=lambda c: str(c).lower() not in clock_names)
+    for c in candidates[:4]:
+        a, b = train[c], test[c]
+        epoch = _unix_epoch_unit(c, a.head(1000))
+        if epoch:
+            pa = pd.to_datetime(a, unit=epoch, errors="coerce", utc=True)
+            pb = pd.to_datetime(b, unit=epoch, errors="coerce", utc=True)
+        elif pd.api.types.is_datetime64_any_dtype(a) or _is_datetime_series(a.head(300)):
+            pa, pb = _parse_datetime_pair(a, b)
+        else:
+            continue
+        valid_a, valid_b = pa.notna(), pb.notna()
+        if valid_a.sum() < 0.9 * len(a) or valid_b.sum() < 0.9 * len(b):
+            continue
+        last = pa.max()
+        after = pb[valid_b] > last
+        if not len(after) or after.mean() < 0.95 or pa.min() == last:
+            continue
+        if after.sum() == len(b):
+            return None
+        origin = pa.min()
+        return (pa - origin).dt.total_seconds(), (pb - origin).dt.total_seconds()
+    return None
+
+
+def _period_edges(v: pd.Series, max_periods: int):
+    if v.nunique() <= max_periods:
+        return None
+    return np.unique(np.nanquantile(v, np.linspace(0, 1, 11)))[1:-1]
+
+
+def _period_values(v: pd.Series, edges):
+    if edges is None:
+        return v
+    values = np.searchsorted(edges, v.to_numpy(), side="right").astype(float)
+    values[v.isna()] = np.nan
+    return pd.Series(values, index=v.index)
+
+
 def time_periods(values: pd.Series, max_periods: int = 60):
     v = values.astype(float)
-    if v.nunique() <= max_periods:
-        return v
-    q = np.unique(np.nanquantile(v, np.linspace(0, 1, 11)))
-    return pd.Series(np.searchsorted(q[1:-1], v.values, side="right"), index=v.index).astype(float)
+    return _period_values(v, _period_edges(v, max_periods))
 
 
 # ---------------------------------------------------------------- признаки-преобразования
@@ -850,13 +889,14 @@ def _key_hash(df: pd.DataFrame, cols):
 
 
 def entity_periods(X, Xt, time_col):
-    """Номера периодов: train — по значениям/квантилям времени, весь test — следующий период после train.
-
-    Строки одного периода не видят таргеты друг друга, как и строки теста — поэтому признаки истории
-    на валидации по времени устроены так же, как на тесте (без утечки внутри периода).
-    """
-    per = time_periods(X[time_col]).astype(float)
-    return per.values, np.full(len(Xt), np.nanmax(per.values) + 1.0)
+    """Use train-defined periods and the actual test time if it overlaps training."""
+    train = X[time_col].astype(float)
+    test = Xt[time_col].astype(float)
+    edges = _period_edges(train, 60)
+    a = _period_values(train, edges)
+    b = _period_values(test, edges)
+    b = b.mask(test > train.max(), a.max() + 1.0)
+    return a.to_numpy(), b.to_numpy()
 
 
 def op_entity_history(X, Xt, y, key_cols, time_col, t_train=None, t_test=None):
@@ -1312,15 +1352,15 @@ def causal_stream_features(train: pd.DataFrame, test: pd.DataFrame, exclude=()) 
     """Generic strictly-causal event-stream features (< t, NEVER >= t, NEVER using target or joined tables).
 
     Captures real-time arrival bursts, inter-arrival gaps, and recent-window event composition strictly before
-    the current event timestamp `t` (identical in online single-event streaming). Protected by a chronological
-    sampling-density guard so differing train/test subsampling rates never cause covariate shift.
+    the current event timestamp `t`. Train timestamps determine eligibility. For held-out periods, only the
+    observed prefix can indicate an incompatible sampling rate.
     """
     import warnings
 
     excl = set(exclude or ()) | (set(train.columns) - set(test.columns))
     n_tr, n_te = len(train), len(test)
     n_tot = n_tr + n_te
-    if n_tot < 500 or n_tot > 1_000_000:
+    if n_tr < 128 or n_tot > 1_000_000:
         return pd.DataFrame(index=train.index), pd.DataFrame(index=test.index)
     # Inspect ONLY raw main-table columns (no '__' from joined auxiliary tables).
     raw_cols = [c for c in test.columns if c in train.columns and c not in excl and "__" not in str(c)]
@@ -1353,27 +1393,15 @@ def causal_stream_features(train: pd.DataFrame, test: pd.DataFrame, exclude=()) 
         warnings.simplefilter("ignore")
         ts = pd.to_datetime(comb[tc], errors="coerce", utc=True)
     valid = ts.notna().values
-    if float(valid.mean()) < 0.95:
+    tr_t = ts.iloc[:n_tr].dropna()
+    if len(tr_t) < 0.95 * n_tr or tr_t.nunique() < 0.05 * len(tr_t):
         return pd.DataFrame(index=train.index), pd.DataFrame(index=test.index)
-    ts_ok = ts.loc[valid]
-    if ts_ok.nunique() / max(len(ts_ok), 1) < 0.05:
-        return pd.DataFrame(index=train.index), pd.DataFrame(index=test.index)
-    # Require sub-daily median positive inter-event gap (< 12h)
-    ts_sorted_ns = np.sort(ts_ok.values.astype("int64"))
-    diffs = np.diff(ts_sorted_ns)
+    # Require sub-daily median positive inter-event gap in the labelled sample (< 12h).
+    tr_ns = np.sort(tr_t.values.astype("int64"))
+    diffs = np.diff(tr_ns)
     pos_diffs = diffs[diffs > 0]
     if len(pos_diffs) < 100 or float(np.median(pos_diffs)) >= 12 * 3600 * 1e9:
         return pd.DataFrame(index=train.index), pd.DataFrame(index=test.index)
-    # Chronological density guard: skip if test is chronologically after train with mismatched sampling rate.
-    tr_t = ts.iloc[:n_tr].dropna()
-    te_t = ts.iloc[n_tr:].dropna()
-    if len(tr_t) > 10 and len(te_t) > 10 and te_t.min() > tr_t.max():
-        r_tr = len(tr_t) / max((tr_t.max() - tr_t.min()).total_seconds(), 1.0)
-        r_te = len(te_t) / max((te_t.max() - te_t.min()).total_seconds(), 1.0)
-        ratio = r_te / max(r_tr, 1e-12)
-        if not (0.4 <= ratio <= 2.5):
-            log(f"stream: пропуск из-за разной плотности train/test ({ratio:.2f}x)")
-            return pd.DataFrame(index=train.index), pd.DataFrame(index=test.index)
 
     v_idx = np.flatnonzero(valid)
     nv = len(v_idx)
@@ -1534,5 +1562,15 @@ def causal_stream_features(train: pd.DataFrame, test: pd.DataFrame, exclude=()) 
         out[f"stream_grp__{gc}__gap_h"] = _scatter_g(g_gap_h)
 
     df = pd.DataFrame(out)
+    after_train = ts_ns > tr_ns[-1]
+    if after_train.any():
+        first = np.flatnonzero(after_train)[0]
+        previous = j_end[after_train] - first
+        elapsed_ns = ts_ns[np.maximum(j_end[after_train] - 1, first)] - ts_ns[first]
+        train_rate = (len(tr_ns) - 1) / max(tr_ns[-1] - tr_ns[0], 1_000_000_000)
+        ratio = np.maximum(previous - 1, 0) / np.maximum(elapsed_ns, 1_000_000_000) / train_rate
+        outside = (previous >= 32) & ((ratio < 0.4) | (ratio > 2.5))
+        if outside.any():
+            df.iloc[orig_pos[after_train][outside], :] = np.nan
     log(f"строго причинный поток событий ({tc}, строго < t): +{df.shape[1]} признаков")
     return df.iloc[:n_tr].reset_index(drop=True), df.iloc[n_tr:].reset_index(drop=True)
